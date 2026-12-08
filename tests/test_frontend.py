@@ -449,9 +449,25 @@ def test_png_export_is_not_given_a_quality_value():
     a sign the format branches got mixed up."""
     js = script_body()
     line = next(l for l in js.splitlines() if "cv.toBlob(r, exportMime(format)" in l)
-    assert 'format === "png" ? undefined' in line, (
-        "PNG must get undefined quality, lossy formats 0.92"
-    )
+    assert "exportQuality(format)" in line
+    body = js[js.index("function exportQuality("):]
+    body = body[: body.index("\n}")]
+    assert 'if (format === "png") return undefined;' in body
+
+
+def test_export_quality_comes_from_the_setting():
+    """JPG and WEBP read the quality field, clamped to its range, and lossless
+    WEBP maps to quality 1, which is what makes Chromium switch encoders."""
+    js = script_body()
+    body = js[js.index("function exportQuality("):]
+    body = body[: body.index("\n}")]
+    assert '$("ex-quality").value' in body
+    assert 'format === "webp" && $("ex-webp-lossless").checked) return 1;' in body
+    assert "Math.min(100, Math.max(50, q)) / 100" in body
+    html = index_text()
+    assert 'id="ex-quality"' in html and 'id="ex-webp-lossless"' in html
+    assert '"ex-quality"' in js[js.index("const REFINE_NUMS"):].splitlines()[0]
+    assert '"ex-webp-lossless"' in js[js.index("const REFINE_CHECKS"):].splitlines()[0]
 
 
 def test_batch_and_single_downloads_read_the_same_selector():

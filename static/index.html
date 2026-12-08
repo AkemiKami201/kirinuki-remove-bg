@@ -112,6 +112,11 @@
         </div>
         <p class="opt-note">Crops each exported image to the subject's bounding box, which is what most product catalogues expect. Padding keeps a margin of that many pixels around it. Applies to downloads only - the result on screen is untouched.</p>
         <div class="row">
+          <label>JPG / WEBP quality <input type="number" id="ex-quality" value="92" min="50" max="100" /></label>
+          <label class="toggle"><input type="checkbox" id="ex-webp-lossless" /> Lossless WEBP</label>
+        </div>
+        <p class="opt-note">Applies to every download, single or batch. 92 is visually clean at a sensible size; 100 is the largest file the lossy encoder makes. Lossless WEBP keeps every pixel exactly, including soft transparent edges, and is usually smaller than the same PNG. PNG is always lossless and ignores both.</p>
+        <div class="row">
           <label class="toggle"><input type="checkbox" id="srvbg-enabled" /> Apply the background on the server (keeps EXIF, colour profile and DPI)</label>
         </div>
         <p class="opt-note">Normally the background is painted in the browser, which rebuilds the image and loses its metadata. Applying it here bakes it in during processing instead, so a white catalogue background keeps the camera data. The result arrives already flattened, so it is no longer transparent.</p>

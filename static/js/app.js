@@ -474,8 +474,8 @@ async function refreshMemoryWarning() {
 
 //  Refinement preferences
 const REFINE_KEY = "rmbg-refinements";
-const REFINE_CHECKS = ["vm-enabled", "am-enabled", "dc-enabled", "pp-enabled", "ha-enabled"];
-const REFINE_NUMS = ["am-fg", "am-bg", "am-erode", "ha-low", "ha-high", "ha-feather"];
+const REFINE_CHECKS = ["vm-enabled", "am-enabled", "dc-enabled", "pp-enabled", "ha-enabled", "ex-webp-lossless"];
+const REFINE_NUMS = ["am-fg", "am-bg", "am-erode", "ha-low", "ha-high", "ha-feather", "ex-quality"];
 
 function saveRefinements() {
   const state = {};
@@ -724,6 +724,14 @@ async function renderJobCanvas(job, format, opts = {}) {
 function exportMime(format) {
   return format === "png" ? "image/png" : format === "webp" ? "image/webp" : "image/jpeg";
 }
+// Chromium encodes WEBP losslessly when toBlob is given a quality of exactly 1
+function exportQuality(format) {
+  if (format === "png") return undefined;
+  if (format === "webp" && $("ex-webp-lossless").checked) return 1;
+  const q = parseInt($("ex-quality").value, 10);
+  if (!Number.isFinite(q)) return 0.92;
+  return Math.min(100, Math.max(50, q)) / 100;
+}
 function exportExt(format) { return format === "jpg" ? "jpg" : format; }
 function exportName(job, format) {
   return job.name.replace(/\.[^.]+$/, "") + "_nobg." + exportExt(format);
@@ -774,7 +782,7 @@ function decodeExifHeader(value) {
 async function jobBlob(job, format, opts) {
   if (canUseServerBlob(job, format, opts)) return job.outBlob;
   const cv = await renderJobCanvas(job, format, opts);
-  const blob = await new Promise(r => cv.toBlob(r, exportMime(format), format === "png" ? undefined : 0.92));
+  const blob = await new Promise(r => cv.toBlob(r, exportMime(format), exportQuality(format)));
   if (format !== "jpg" || !job.exif) return blob;
   try {
     const patched = withJpegExif(new Uint8Array(await blob.arrayBuffer()), job.exif);
