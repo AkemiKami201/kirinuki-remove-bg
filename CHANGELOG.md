@@ -7,7 +7,7 @@ This project is a fork of
 The upstream history up to v1.15.2 is not repeated here; this changelog starts
 at the point the fork diverged.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-07
 
 ### Added
 
