@@ -36,6 +36,8 @@ def test_health(client):
     assert body["pinned_model"] == server._PINNED_MODEL
     assert body["idle_ttl_seconds"] == server.MODEL_IDLE_TTL
     assert isinstance(body["loaded_models"], list)
+    assert body["pid"] == os.getpid(), "kirinuki stop verifies the pid against this"
+    assert "ppid" in body
 
 
 def test_models_payload(client):

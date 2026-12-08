@@ -226,3 +226,53 @@ def test_uninstall_stops_a_running_server_first(cli):
     directory refuses to go while the background server is alive."""
     body = body_of(cli, "function cmdUninstall(")
     assert "pidAlive(pid)" in body and "cmdStop()" in body
+
+
+def test_stop_only_kills_a_pid_the_server_confirms(cli):
+    """After a reboot the pid in the file can belong to another program, and
+    stop used to SIGTERM it on the strength of process.kill(pid, 0) alone."""
+    body = body_of(cli, "async function cmdStop(", "\n}\n")
+    assert "healthOwnsPid(h, pid)" in body
+    assert "--force" in body
+    owns = body_of(cli, "function healthOwnsPid(")
+    assert "h.pid === pid" in owns and "h.ppid === pid" in owns, (
+        "Windows venvs run python.exe as a launcher, so the parent pid counts too"
+    )
+    # The pid file goes only once the process is gone.
+    assert body.index("pidAlive(pid) && Date.now() < deadline") < body.rindex("removePidFile()")
+
+
+def test_dependencies_follow_requirements_txt(cli):
+    """A fixed import list missed any dependency an update added, so the app
+    failed to start after `kirinuki update`."""
+    body = body_of(cli, "function ensureSetup(", "\n}\n")
+    assert "requirementsHash()" in body and "REQ_STAMP" in body
+    assert "have === want" in body, "an unchanged venv skips the slow checks"
+    assert "function depsInstalled(" not in cli
+
+
+def test_start_reports_a_server_that_died_while_starting(cli):
+    body = body_of(cli, "async function cmdStart(", "\n}\n")
+    assert "waitUp(120000, () => exited)" in body
+    assert "logTailFrom(logStart" in body
+
+
+def test_web_opens_the_browser_once_the_server_answers(cli):
+    body = body_of(cli, "async function cmdWeb(", "\n}\n")
+    assert "setTimeout(() => openBrowser" not in body
+    assert "waitUp(" in body and "openBrowser(URL)" in body
+
+
+def test_init_fails_when_the_model_download_fails(cli):
+    body = body_of(cli, "function cmdInit(", "\n}\n")
+    assert "r.status !== 0" in body and "process.exit(" in body
+
+
+def test_update_check_is_cached_for_a_day(cli):
+    body = body_of(cli, "function autoUpdateIfNewer(", "\n}\n")
+    assert "latestVersionCached()" in body
+    assert "UPDATE_CHECK_MS = 24 * 60 * 60 * 1000" in cli
+
+
+def test_an_invalid_port_is_rejected_up_front(cli):
+    assert "PORT must be a number from 1 to 65535" in cli

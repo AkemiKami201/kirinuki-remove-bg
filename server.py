@@ -635,6 +635,12 @@ async def health():
         "pinned_model": _PINNED_MODEL,
         "loaded_models": list(_SESSIONS.keys()),
         "idle_ttl_seconds": MODEL_IDLE_TTL,
+        # `kirinuki stop` checks these against its pid file before killing
+        # anything: after a reboot that pid can belong to another program.
+        # ppid covers Windows, where the venv's python.exe is a launcher
+        # that runs the real interpreter as its child.
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
     }
 
 

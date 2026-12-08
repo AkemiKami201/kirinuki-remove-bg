@@ -25,6 +25,7 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const net = require("net");
+const crypto = require("crypto");
 
 const APP_DIR = path.join(__dirname, "..");
 const HOME = process.env.RBL_HOME || path.join(os.homedir(), ".kirinuki");
@@ -33,6 +34,12 @@ const IS_WIN = process.platform === "win32";
 const VENV_PY = IS_WIN ? path.join(VENV_DIR, "Scripts", "python.exe") : path.join(VENV_DIR, "bin", "python");
 const PID_FILE = path.join(HOME, "server.pid");
 const LOG_FILE = path.join(HOME, "server.log");
+// Hash of the requirements.txt the venv was last installed from.
+const REQ_STAMP = path.join(HOME, "requirements.sha256");
+// Last answer from npm about the newest version, so a launch does not wait on
+// the network every time.
+const UPDATE_CHECK = path.join(HOME, "update-check.json");
+const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000;
 const PORT = process.env.PORT || "7860";
 const HOST = process.env.HOST || "127.0.0.1";
 const URL = `http://${HOST}:${PORT}`;
@@ -40,6 +47,11 @@ const APP_NAME = "Kirinuki";   // matches the UI and electron/main.js
 // Tested major of Electron. "latest" let a new major with breaking changes
 // reach users without any change on our side; move this deliberately.
 const ELECTRON_VERSION = "^43";
+
+if (!/^\d+$/.test(PORT) || Number(PORT) < 1 || Number(PORT) > 65535) {
+  process.stderr.write(`PORT must be a number from 1 to 65535 (got "${PORT}").\n`);
+  process.exit(1);
+}
 
 function log(m) { process.stdout.write(">> " + m + "\n"); }
 function err(m) { process.stderr.write(m + "\n"); }
@@ -82,29 +94,39 @@ function findPython() {
 function venvHealthy() {
   return fs.existsSync(VENV_PY) && spawnSync(VENV_PY, ["-c", "import sys"]).status === 0;
 }
-function depsInstalled() {
-  return spawnSync(VENV_PY, ["-c", "import fastapi, uvicorn, rembg, PIL, multipart, onnxruntime, psutil"]).status === 0;
+function requirementsHash() {
+  return crypto.createHash("sha256")
+    .update(fs.readFileSync(path.join(APP_DIR, "requirements.txt")))
+    .digest("hex");
 }
+function readStamp() { try { return fs.readFileSync(REQ_STAMP, "utf8").trim(); } catch { return null; } }
+
+// Installs from requirements.txt whenever it differs from the one the venv
+// was built from. Checking a fixed list of imports missed any dependency an
+// update added, and importing onnxruntime and rembg cost seconds per launch.
 function ensureSetup() {
-  const py = findPython();
-  if (!py) {
-    err("\nkirinuki needs Python 3.11 or newer.\n" +
-        "Install it from https://www.python.org/downloads/ (or `brew install python`) and try again.\n" +
-        (IS_WIN ? "On Windows, tick \"Add python.exe to PATH\" in the installer.\n" : ""));
-    process.exit(1);
-  }
+  const want = requirementsHash();
+  const have = readStamp();
+  if (have === want && venvHealthy()) return;
+
   fs.mkdirSync(HOME, { recursive: true });
   if (!venvHealthy()) {
+    const py = findPython();
+    if (!py) {
+      err("\nkirinuki needs Python 3.11 or newer.\n" +
+          "Install it from https://www.python.org/downloads/ (or `brew install python`) and try again.\n" +
+          (IS_WIN ? "On Windows, tick \"Add python.exe to PATH\" in the installer.\n" : ""));
+      process.exit(1);
+    }
     log("Creating Python environment (first run)...");
     if (run(py.cmd, [...py.pre, "-m", "venv", VENV_DIR]).status !== 0) { err("Failed to create the virtualenv."); process.exit(1); }
   }
-  if (!depsInstalled()) {
-    log("Installing dependencies (first run can take 2-5 min)...");
-    run(VENV_PY, ["-m", "pip", "install", "--upgrade", "pip"]);
-    if (run(VENV_PY, ["-m", "pip", "install", "-r", path.join(APP_DIR, "requirements.txt")]).status !== 0) {
-      err("Failed to install dependencies."); process.exit(1);
-    }
+  log(have ? "Updating dependencies (requirements changed)..." : "Installing dependencies (first run can take 2-5 min)...");
+  run(VENV_PY, ["-m", "pip", "install", "--upgrade", "pip"]);
+  if (run(VENV_PY, ["-m", "pip", "install", "-r", path.join(APP_DIR, "requirements.txt")]).status !== 0) {
+    err("Failed to install dependencies."); process.exit(1);
   }
+  try { fs.writeFileSync(REQ_STAMP, want + "\n"); } catch (e) { err("Could not record the installed requirements: " + e.message); }
 }
 function serverEnv() {
   return Object.assign({}, process.env, { HOST, PORT });
@@ -121,10 +143,37 @@ function isUp() {
     req.setTimeout(1500, () => { req.destroy(); res(false); });
   });
 }
-async function waitUp(timeoutMs) {
+// The parsed /health answer, or null when nothing (or something else) answers.
+function health() {
+  return new Promise((res) => {
+    const req = http.get(URL + "/health", (r) => {
+      let body = "";
+      r.setEncoding("utf8");
+      r.on("data", (c) => { body += c; });
+      r.on("end", () => {
+        if (r.statusCode !== 200) return res(null);
+        try { res(JSON.parse(body)); } catch { res(null); }
+      });
+    });
+    req.on("error", () => res(null));
+    req.setTimeout(1500, () => { req.destroy(); res(null); });
+  });
+}
+// Stops early when stopIf() says the server process is gone.
+async function waitUp(timeoutMs, stopIf) {
   const t0 = Date.now();
-  while (Date.now() - t0 < (timeoutMs || 120000)) { if (await isUp()) return true; await new Promise(r => setTimeout(r, 800)); }
+  while (Date.now() - t0 < (timeoutMs || 120000)) {
+    if (await isUp()) return true;
+    if (stopIf && stopIf()) return false;
+    await new Promise(r => setTimeout(r, 500));
+  }
   return false;
+}
+function logTailFrom(offset, lines) {
+  try {
+    const text = fs.readFileSync(LOG_FILE, "utf8").slice(offset);
+    return text.split(/\r?\n/).filter(Boolean).slice(-lines).join("\n");
+  } catch { return ""; }
 }
 function portInUse() {
   return new Promise((res) => {
@@ -145,11 +194,7 @@ function semverGt(a, b) {
 function autoUpdateIfNewer() {
   if (process.env.RBL_NO_UPDATE) return;
   const cur = currentVersion(); if (!cur) return;
-  let latest = null;
-  try {
-    const r = npm(["view", "kirinuki", "version"], { stdio: "pipe", encoding: "utf8", timeout: 7000 });
-    if (r.status === 0) latest = (r.stdout || "").trim();
-  } catch { return; }
+  const latest = latestVersionCached();
   if (!latest || !semverGt(latest, cur)) return;
   if (!process.env.RBL_AUTO_UPDATE) {
     log(`A newer version is available (v${cur} -> v${latest}). Run \`kirinuki update\` to install it.`);
@@ -158,8 +203,26 @@ function autoUpdateIfNewer() {
   log(`Updating ${cur} -> ${latest} (applies on the next launch)...`);
   npm(["install", "-g", "kirinuki@latest"]);
 }
+// Asks npm at most once a day; offline, that used to add up to 7 s to every
+// launch. `kirinuki update` always asks.
+function latestVersionCached() {
+  try {
+    const c = JSON.parse(fs.readFileSync(UPDATE_CHECK, "utf8"));
+    if (Date.now() - c.checkedAt < UPDATE_CHECK_MS) return c.latest || null;
+  } catch { /* no cache yet */ }
+  const latest = npmLatest();
+  try {
+    fs.mkdirSync(HOME, { recursive: true });
+    fs.writeFileSync(UPDATE_CHECK, JSON.stringify({ checkedAt: Date.now(), latest }));
+  } catch { /* the check simply runs again next time */ }
+  return latest;
+}
 function readPid() { try { return parseInt(fs.readFileSync(PID_FILE, "utf8").trim(), 10) || 0; } catch { return 0; } }
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
+function removePidFile() { try { fs.unlinkSync(PID_FILE); } catch {} }
+// After a reboot the pid in the file can belong to an unrelated program, so
+// a pid is only ours when the server on our port reports it.
+function healthOwnsPid(h, pid) { return !!h && (h.pid === pid || h.ppid === pid); }
 
 // ---- commands ----
 async function cmdWeb() {
@@ -169,51 +232,100 @@ async function cmdWeb() {
   autoUpdateIfNewer();
   log(`Starting server on ${URL}`);
   log("(Ctrl+C to stop)");
-  setTimeout(() => openBrowser(URL), 2500);
   const child = spawn(VENV_PY, [path.join(APP_DIR, "server.py")], { stdio: "inherit", env: serverEnv() });
+  let exited = false;
   try { fs.writeFileSync(PID_FILE, String(child.pid)); } catch {}
-  child.on("exit", (code) => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(code || 0); });
+  child.on("exit", (code) => { exited = true; removePidFile(); process.exit(code || 0); });
+  // Open the browser once the server answers, not after a fixed delay that
+  // a slow first start overran, leaving a connection-refused page.
+  waitUp(180000, () => exited).then((ok) => { if (ok) openBrowser(URL); });
   process.on("SIGINT", () => child.kill("SIGINT"));
   process.on("SIGTERM", () => child.kill("SIGTERM"));
 }
 async function cmdStart() {
   if (await isUp()) { log(`Already running — open ${URL}`); openBrowser(URL); return; }
-  const pid = readPid();
-  if (pid && pidAlive(pid)) { log(`Already running (pid ${pid}) on ${URL}`); return; }
   if (await portInUse()) { err(`Port ${PORT} is in use by another app. Use a different PORT, e.g.  PORT=8000 kirinuki start`); process.exit(1); }
   ensureSetup();
   log("Starting server in the background...");
+  fs.mkdirSync(HOME, { recursive: true });
+  const logStart = fs.existsSync(LOG_FILE) ? fs.statSync(LOG_FILE).size : 0;
   const out = fs.openSync(LOG_FILE, "a");
   const child = spawn(VENV_PY, [path.join(APP_DIR, "server.py")], { stdio: ["ignore", out, out], env: serverEnv(), detached: true });
+  let exited = null;
+  child.on("exit", (code, signal) => { exited = signal ? `signal ${signal}` : `code ${code}`; });
   fs.writeFileSync(PID_FILE, String(child.pid));
+  const ok = await waitUp(120000, () => exited);
+  if (exited) {
+    // It died while starting: say so now, with the reason, instead of
+    // waiting out the timeout and calling it "still warming up".
+    removePidFile();
+    err(`The server stopped while starting (${exited}). Last lines of ${LOG_FILE}:`);
+    err(logTailFrom(logStart, 15) || "  (no output)");
+    process.exit(1);
+  }
   child.unref();
-  const ok = await waitUp(120000);
   if (ok) { log(`Running on ${URL} (pid ${child.pid})`); log(`Logs: ${LOG_FILE} — stop with: kirinuki stop`); openBrowser(URL); }
-  else { log(`Started (pid ${child.pid}); still warming up. Logs: ${LOG_FILE}`); }
+  else { log(`Started (pid ${child.pid}) but it has not answered yet. Logs: ${LOG_FILE}`); }
   process.exit(0);
 }
-function cmdStop() {
+async function cmdStop(rest) {
+  const force = (rest || []).includes("--force");
   const pid = readPid();
-  if (!pid || !pidAlive(pid)) { log("No background server is running."); try { fs.unlinkSync(PID_FILE); } catch {} return; }
+  if (!pid || !pidAlive(pid)) {
+    log("No background server is running.");
+    removePidFile();
+    return;
+  }
+  const h = await health();
+  if (!healthOwnsPid(h, pid) && !force) {
+    if (h) {
+      // Our server answers under another pid: the file is left over and the
+      // pid now belongs to some other program. Never signal it.
+      removePidFile();
+      err(`The pid file pointed at ${pid}, which is not the Kirinuki server on ${URL}; it was left alone and the stale file removed.`);
+      err("That server was started another way (kirinuki web or the desktop app); stop it from there.");
+    } else {
+      err(`pid ${pid} is running, but no Kirinuki server answers on ${URL} to confirm it is ours.`);
+      err("After a restart that pid can belong to another program, so it was left alone.");
+      err("If you are sure it is the Kirinuki server, run:  kirinuki stop --force");
+    }
+    process.exitCode = 1;
+    return;
+  }
   try {
     // Windows has no SIGTERM, and the Python process can hold several GB, so
     // end the whole tree rather than leaving it orphaned.
     if (IS_WIN) spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
     else process.kill(pid, "SIGTERM");
-    log(`Stopped server (pid ${pid}).`);
-  } catch (e) { err("Could not stop: " + e.message); }
-  try { fs.unlinkSync(PID_FILE); } catch {}
+  } catch (e) { err("Could not stop: " + e.message); process.exitCode = 1; return; }
+
+  // Only forget the pid once the process is really gone.
+  const deadline = Date.now() + 10000;
+  while (pidAlive(pid) && Date.now() < deadline) await new Promise(r => setTimeout(r, 200));
+  if (pidAlive(pid) && !IS_WIN) {
+    log("The server did not exit within 10 s; killing it.");
+    try { process.kill(pid, "SIGKILL"); } catch {}
+    await new Promise(r => setTimeout(r, 500));
+  }
+  if (pidAlive(pid)) { err(`Could not stop pid ${pid}.`); process.exitCode = 1; return; }
+  removePidFile();
+  log(`Stopped server (pid ${pid}).`);
 }
 function cmdInit() {
   ensureSetup();
   log("Downloading the default model...");
-  run(VENV_PY, [path.join(APP_DIR, "server.py"), "models", "pull"]);
+  const r = run(VENV_PY, [path.join(APP_DIR, "server.py"), "models", "pull"]);
+  if (r.status !== 0) {
+    err("Could not download the default model. Check the connection and run `kirinuki init` again.");
+    process.exit(r.status || 1);
+  }
   log("Ready. Start it with: kirinuki start   (or kirinuki web)");
 }
 function cmdModels(rest) {
   ensureSetup();
   const r = run(VENV_PY, [path.join(APP_DIR, "server.py"), "models", ...rest]);
-  process.exit(r.status || 0);
+  // A null status means it was killed by a signal: that is not success.
+  process.exit(r.status === null ? 1 : r.status);
 }
 function startMenuDir() {
   return path.join(process.env.APPDATA || os.homedir(), "Microsoft", "Windows", "Start Menu", "Programs");
@@ -538,7 +650,7 @@ function rmrf(target) {
   catch (e) { err("Could not remove " + target + ": " + e.message); return false; }
 }
 
-function cmdUninstall(rest) {
+async function cmdUninstall(rest) {
   const flags = rest.map((a) => a.toLowerCase());
   const assumeYes = flags.includes("--yes") || flags.includes("-y");
   const keepModels = flags.includes("--keep-models");
@@ -546,7 +658,7 @@ function cmdUninstall(rest) {
   // Stop a background server first: on Windows a running python.exe holds its
   // own files open and the directory refuses to go.
   const pid = readPid();
-  if (pid && pidAlive(pid)) { log("Stopping the background server first..."); cmdStop(); }
+  if (pid && pidAlive(pid)) { log("Stopping the background server first..."); await cmdStop(); }
 
   const inside = (parent, child) => {
     const rel = path.relative(path.resolve(parent), path.resolve(child));
@@ -603,7 +715,8 @@ kirinuki — remove image backgrounds locally
 Usage:
   kirinuki web                     Start the web server (foreground, Ctrl+C to stop)
   kirinuki start                   Start the server in the background
-  kirinuki stop                    Stop the background server
+  kirinuki stop [--force]          Stop the background server (--force skips
+                                   the check that the pid is still ours)
   kirinuki init                    Set up and download the default model
   kirinuki desktop                 Open as a desktop app (Electron)
   kirinuki desktop install         Install as an app (macOS .app / Linux launcher / Windows shortcut)
@@ -629,7 +742,7 @@ function main() {
   switch (cmd) {
     case "web": case "serve": return cmdWeb();
     case "start": case "up": return void cmdStart();
-    case "stop": case "down": return cmdStop();
+    case "stop": case "down": return cmdStop(rest);
     case "init": case "setup": return cmdInit();
     case "desktop": case "app": return cmdDesktop(rest);
     case "models": case "model": return cmdModels(rest);
