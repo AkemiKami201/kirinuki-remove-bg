@@ -177,10 +177,15 @@ async function reportStorageFailure(err, what) {
   toast(`Out of browser storage${room}. Results stay on screen but will be lost on reload — delete older sessions to free space.`, "err");
 }
 
+// Queued and failed images are saved too, with their original, so a reload
+// does not silently drop them: they come back as retryable errors.
 async function persistJob(job) {
-  if (job.state !== "done" || !job.inBlob || !job.outBlob) return;
+  if (!job.inBlob) return;
+  const done = job.state === "done";
+  if (done && !job.outBlob) return;
+  const state = done ? "done" : job.state === "error" ? "error" : "queued";
   try {
-    await idbPut({ id: job.id, sessionId: job.sessionId, sessionCreatedAt: sessionCreatedAt(job.sessionId), createdAt: job.createdAt, name: job.name, model: job.model, ms: job.ms, outKB: job.outKB, bg: job.bg, inBlob: job.inBlob, outBlob: job.outBlob, exif: job.exif });
+    await idbPut({ id: job.id, sessionId: job.sessionId, sessionCreatedAt: sessionCreatedAt(job.sessionId), createdAt: job.createdAt, name: job.name, model: job.model, ms: job.ms, outKB: job.outKB, bg: job.bg, inBlob: job.inBlob, outBlob: done ? job.outBlob : null, exif: done ? job.exif : null, state, err: job.err || null, errKind: job.errKind || null });
   } catch (e) {
     warn(`saving ${job.name}`, e);
     await reportStorageFailure(e, job.name);
@@ -212,7 +217,10 @@ function jobError(kind, message) { const e = new Error(message); e.kind = kind; 
 // down or unreachable. Anything with a status code resolves normally.
 async function netFetch(url, opts) {
   try { return await fetch(url, opts); }
-  catch (e) { throw jobError("offline", "Could not reach the local server"); }
+  catch (e) {
+    if (e.name === "AbortError") throw e;   // our own cancel or timeout
+    throw jobError("offline", "Could not reach the local server");
+  }
 }
 
 function httpErrorKind(status) {
@@ -227,7 +235,21 @@ const ERROR_HINTS = {
   offline: "Make sure Kirinuki is still running, then retry. The queue is paused.",
   model: "The model could not be loaded. Check the Models page, then retry.",
   server: "Processing failed on the server. Retry, or try another model.",
+  timeout: "It took longer than the time limit. Try lighter settings, a lighter model or a smaller image, then retry.",
+  cancelled: "Cancelled. Retry to process it again.",
+  interrupted: "The page was closed or reloaded before this image finished. Retry to process it.",
 };
+
+// Generous: ViTMatte on a large image on CPU can take minutes.
+const PROCESS_TIMEOUT_MS = 10 * 60 * 1000;
+// A model that is still downloading reports progress; one that has shown no
+// change at all for this long is stuck.
+const MODEL_STALL_MS = 3 * 60 * 1000;
+
+function stateLabel(job) {
+  if (job.state === "error" && job.errKind === "cancelled") return "Cancelled";
+  return BADGE_TEXT[job.state];
+}
 
 async function getStatus(model) { const r = await netFetch("/model_status?model=" + encodeURIComponent(model)); if (!r.ok) throw jobError("server", "Model status check failed"); return r.json(); }
 async function warmup(model) { const fd = new FormData(); fd.append("model", model); await fetch("/warmup", { method: "POST", body: fd }); }
@@ -237,10 +259,20 @@ async function pinDefaultModel(model, warm) {
   const fd = new FormData(); fd.append("model", model); if (warm) fd.append("warmup", "true");
   try { await fetch("/set_default_model", { method: "POST", body: fd }); } catch (e) { warn("pinning default model", e); }
 }
-async function waitForModel(model, onTick) {
+async function waitForModel(model, onTick, signal) {
   let s = await getStatus(model); if (s.state === "ready") return s;
   await warmup(model);
-  while (true) { s = await getStatus(model); if (onTick) onTick(s); if (s.state === "ready") return s; if (s.state === "error") throw jobError("model", s.error || "Model failed to load"); await sleep(800); }
+  let sig = null, since = Date.now();
+  while (true) {
+    if (signal && signal.aborted) throw new DOMException("Aborted", "AbortError");
+    s = await getStatus(model); if (onTick) onTick(s);
+    if (s.state === "ready") return s;
+    if (s.state === "error") throw jobError("model", s.error || "Model failed to load");
+    const now = JSON.stringify([s.state, s.progress, s.downloaded]);
+    if (now !== sig) { sig = now; since = Date.now(); }
+    else if (Date.now() - since > MODEL_STALL_MS) throw jobError("model", "Loading the model stalled with no progress");
+    await sleep(800);
+  }
 }
 
 //  Models
@@ -743,6 +775,7 @@ function enqueue(files) {
     added++;
   }
   if (added) {
+    for (const job of jobs.slice(-added)) persistJob(job);
     viewedSessionId = currentSessionId; renderAll(); warnIfStorageNearlyFull(); pump();
     // Full-size originals make the sidebar and cards slow to paint; swap in a
     // small preview as soon as one is ready.
@@ -784,8 +817,12 @@ async function pump() {
         kind = e.kind || "server";
         warn(`processing ${job.name}`, e);
         if (jobs.includes(job)) {
-          if (job.prev) restorePrevious(job, e.message || "Error");
-          else { job.state = "error"; job.err = e.message || "Error"; job.errKind = kind; failed.push(job); }
+          if (job.prev) restorePrevious(job, e.message || "Error", kind);
+          else {
+            job.state = "error"; job.err = e.message || "Error"; job.errKind = kind;
+            if (kind !== "cancelled") failed.push(job);
+            persistJob(job);
+          }
         }
       }
       processingJobId = null;
@@ -805,7 +842,24 @@ async function pump() {
   else if (failed.length > 1) toast(`${failed.length} images failed. Use "Retry failed" to try them again.`, "err");
 }
 
+// Wraps the request in an AbortController so it can be cancelled by the user,
+// stopped by the time limit, or dropped when the image is deleted mid-flight.
 async function runJob(job) {
+  const ctrl = new AbortController();
+  job.ctrl = ctrl; job.cancelled = false; job.timedOut = false;
+  try {
+    await runJobRequest(job, ctrl);
+  } catch (e) {
+    if (e.name !== "AbortError") throw e;
+    if (job.timedOut) throw jobError("timeout", `Took longer than ${PROCESS_TIMEOUT_MS / 60000} minutes`);
+    throw jobError("cancelled", "Cancelled");
+  } finally {
+    clearTimeout(job.timer);
+    job.ctrl = null; job.timer = null;
+  }
+}
+
+async function runJobRequest(job, ctrl) {
   const t0 = performance.now();
   let st = await getStatus(job.model);
   if (st.state !== "ready") {
@@ -814,7 +868,7 @@ async function runJob(job) {
     job.state = st.downloaded ? "loading-model" : "downloading-model";
     updateJob(job);
     setStatus(st.downloaded ? `loading ${job.model} into memory…` : `downloading ${job.model}…`, true);
-    await waitForModel(job.model);
+    await waitForModel(job.model, null, ctrl.signal);
   }
   job.state = "processing"; updateJob(job); setStatus("processing…", true);
   const fd = new FormData(); fd.append("image", job.file); fd.append("model", job.model);
@@ -833,7 +887,8 @@ async function runJob(job) {
     const bg = effectiveBg(job);
     if (bg !== "checker") fd.append("bgcolor", bg);
   }
-  const r = await netFetch("/remove", { method: "POST", body: fd });
+  job.timer = setTimeout(() => { job.timedOut = true; ctrl.abort(); }, PROCESS_TIMEOUT_MS);
+  const r = await netFetch("/remove", { method: "POST", body: fd, signal: ctrl.signal });
   if (!r.ok) { let d = "Server error"; try { d = (await r.json()).detail || d; } catch { } throw jobError(httpErrorKind(r.status), d); }
   const blob = await r.blob();
   if (job.outUrl) URL.revokeObjectURL(job.outUrl);
@@ -866,11 +921,12 @@ function reprocessJob(job, newModel) {
   updateJob(job); pump();
 }
 
-function restorePrevious(job, message) {
+function restorePrevious(job, message, kind) {
   const prev = job.prev;
   delete job.prev;
   Object.assign(job, prev, { state: "done", err: null, errKind: null });
-  toast(`Reprocessing "${job.name}" failed: ${message}. The previous result was kept.`, "err");
+  if (kind === "cancelled") toast(`Reprocessing "${job.name}" cancelled. The previous result was kept.`);
+  else toast(`Reprocessing "${job.name}" failed: ${message}. The previous result was kept.`, "err");
 }
 
 // runJob has already revoked the old object URLs when it replaced them.
@@ -879,6 +935,18 @@ function dropPrevious(job) {
   if (job.prev.outUrl && job.prev.outUrl !== job.outUrl) URL.revokeObjectURL(job.prev.outUrl);
   if (job.prev.outPreview && job.prev.outPreview !== job.outPreview) URL.revokeObjectURL(job.prev.outPreview);
   delete job.prev;
+}
+
+// A queued image is cancelled on the spot; one in flight is aborted, which also
+// tells the server to skip any work it has not started yet.
+function cancelJob(job) {
+  if (job.state === "queued") {
+    if (job.prev) { restorePrevious(job, "Cancelled", "cancelled"); updateJob(job); return; }
+    job.state = "error"; job.err = "Cancelled"; job.errKind = "cancelled";
+    persistJob(job); updateJob(job); renderQueueInfo();
+    return;
+  }
+  if (job.ctrl) { job.cancelled = true; job.ctrl.abort(); }
 }
 
 function canRetry(job) { return job.state === "error" && job.errKind !== "input"; }
@@ -891,7 +959,8 @@ function retryJob(job, model) {
 }
 
 function retryFailed() {
-  const victims = jobs.filter(j => j.sessionId === viewedSessionId && canRetry(j));
+  // Cancelled images were stopped on purpose; they keep their own Retry.
+  const victims = jobs.filter(j => j.sessionId === viewedSessionId && canRetry(j) && j.errKind !== "cancelled");
   if (!victims.length) return;
   for (const j of victims) { j.state = "queued"; j.err = null; j.errKind = null; updateJob(j); }
   pump();
@@ -1241,8 +1310,9 @@ function renderQueueInfo() {
   const closeAll = $("close-all");
   closeAll.disabled = inView.length === 0;
   closeAll.textContent = (inView.length && visible.length === 0) ? "Show all" : "Close all";
-  const failed = inView.filter(j => j.state === "error").length;
-  const retriable = inView.filter(canRetry).length;
+  const failed = inView.filter(j => j.state === "error" && j.errKind !== "cancelled").length;
+  const cancelled = inView.filter(j => j.state === "error" && j.errKind === "cancelled").length;
+  const retriable = inView.filter(j => canRetry(j) && j.errKind !== "cancelled").length;
   const retry = $("retry-failed");
   retry.hidden = retriable === 0;
   retry.textContent = `Retry failed (${retriable})`;
@@ -1250,6 +1320,7 @@ function renderQueueInfo() {
   if (done) parts.push(`${done} processed`);
   if (pending) parts.push(`${pending} ${queuePaused && !processing ? "paused" : "in queue"}`);
   if (failed) parts.push(`${failed} failed`);
+  if (cancelled) parts.push(`${cancelled} cancelled`);
   $("queue-info").textContent = parts.join(" · ");
 }
 $("close-all").addEventListener("click", () => {
@@ -1315,7 +1386,7 @@ function renderCard(job) {
   const modelTitle = INFO[job.model]?.title || job.model;
   const metaLine = job.state === "done" ? `${modelTitle} · processed <span class="ago" data-ts="${job.createdAt}">${timeAgo(job.createdAt)}</span>` : modelTitle;
   const metaRight = job.state === "done" ? `<span class="meta">${job.outKB} KB · ${job.ms}s</span>` : "";
-  head.innerHTML = `<span class="ci-left"><span class="name" title="${esc(job.name)}">${esc(job.name)}</span><span class="cmeta">${metaLine}</span></span><span class="right">${metaRight}<span class="badge ${job.state}">${BADGE_TEXT[job.state]}</span><button class="card-close icon-btn" title="Close from view">${ICON_CLOSE}</button></span>`;
+  head.innerHTML = `<span class="ci-left"><span class="name" title="${esc(job.name)}">${esc(job.name)}</span><span class="cmeta">${metaLine}</span></span><span class="right">${metaRight}<span class="badge ${job.state}">${stateLabel(job)}</span><button class="card-close icon-btn" title="Close from view">${ICON_CLOSE}</button></span>`;
   head.querySelector(".card-close").addEventListener("click", () => hideJob(job.id));
   card.appendChild(head);
 
@@ -1382,7 +1453,18 @@ function renderCard(job) {
     card.appendChild(foot);
   }
   else if (job.state === "error") card.appendChild(errorFoot(job));
+  else card.appendChild(pendingFoot(job));
   return card;
+}
+
+function pendingFoot(job) {
+  const foot = document.createElement("div"); foot.className = "card-foot";
+  const grp = document.createElement("div"); grp.className = "grp";
+  const b = document.createElement("button"); b.textContent = "Cancel";
+  b.title = job.state === "queued" ? "Take this image out of the queue" : "Stop processing this image";
+  b.addEventListener("click", () => cancelJob(job));
+  grp.appendChild(b); foot.appendChild(grp);
+  return foot;
 }
 
 function errorFoot(job) {
@@ -1441,7 +1523,7 @@ function buildSideItem(job) {
   if (src) { const im = document.createElement("img"); im.src = src; im.alt = ""; im.addEventListener("error", () => thumb.innerHTML = ICON_WARN); thumb.appendChild(im); }
   else thumb.innerHTML = ICON_WARN;
   const meta = document.createElement("div"); meta.className = "side-meta";
-  const sub = job.state === "done" ? `<span class="ago" data-ts="${job.createdAt}">${timeAgo(job.createdAt)}</span>` : BADGE_TEXT[job.state];
+  const sub = job.state === "done" ? `<span class="ago" data-ts="${job.createdAt}">${timeAgo(job.createdAt)}</span>` : stateLabel(job);
   meta.innerHTML = `<div class="side-name" title="${esc(job.name)}">${esc(job.name)}</div><div class="side-sub ${job.state}"${job.err ? ` title="${esc(job.err)}"` : ""}>${sub}</div>`;
   const d = document.createElement("button"); d.className = "side-del icon-btn"; d.title = "Delete image"; d.innerHTML = ICON_TRASH;
   d.addEventListener("click", (e) => { e.stopPropagation(); deleteJob(job.id); });
@@ -1550,6 +1632,7 @@ function runCompare() {
       transient: true,
     });
   }
+  for (const job of jobs.slice(-picks.length)) persistJob(job);
   viewedSessionId = src.sessionId;
   toast(`Comparing ${picks.length} model${picks.length > 1 ? "s" : ""} on "${src.name}"`);
   renderAll();
@@ -1798,7 +1881,7 @@ function deleteJob(id) {
   const j = jobs[i];
   if (j.inPreview) URL.revokeObjectURL(j.inPreview);
   if (j.outPreview) URL.revokeObjectURL(j.outPreview);
-  if (id === processingJobId) toast("Removed; the image in progress will be discarded when it finishes");
+  if (id === processingJobId && j.ctrl) { j.cancelled = true; j.ctrl.abort(); }
   if (j.inUrl) URL.revokeObjectURL(j.inUrl); if (j.outUrl) URL.revokeObjectURL(j.outUrl);
   jobs.splice(i, 1);
   refreshStorageAfter([idbDelete(id)]);
@@ -1808,7 +1891,7 @@ function deleteJob(id) {
 }
 function deleteSession(id) {
   const victims = jobs.filter(j => j.sessionId === id);
-  if (victims.some(j => j.id === processingJobId)) toast("Removed; the image in progress will be discarded when it finishes");
+  for (const j of victims) if (j.id === processingJobId && j.ctrl) { j.cancelled = true; j.ctrl.abort(); }
   const deletions = [];
   for (const j of victims) { if (j.inUrl) URL.revokeObjectURL(j.inUrl); if (j.outUrl) URL.revokeObjectURL(j.outUrl); if (j.inPreview) URL.revokeObjectURL(j.inPreview); if (j.outPreview) URL.revokeObjectURL(j.outPreview); deletions.push(idbDelete(j.id)); }
   jobs = jobs.filter(j => j.sessionId !== id);
@@ -1862,7 +1945,13 @@ async function restoreFromIDB() {
     try {
       const sid = rec.sessionId || "legacy";
       if (!sessMap[sid]) sessMap[sid] = rec.sessionCreatedAt || rec.createdAt;
-      jobs.push({ id: rec.id, sessionId: sid, createdAt: rec.createdAt, name: rec.name, model: rec.model, state: "done", ms: rec.ms, outKB: rec.outKB, bg: rec.bg != null ? rec.bg : null, inBlob: rec.inBlob, outBlob: rec.outBlob, exif: rec.exif || null, file: rec.inBlob, inUrl: URL.createObjectURL(rec.inBlob), outUrl: URL.createObjectURL(rec.outBlob), err: null, hidden: false });
+      // Records from before failures were saved have no state: they are done.
+      const saved = rec.state || "done";
+      const done = saved === "done";
+      const job = { id: rec.id, sessionId: sid, createdAt: rec.createdAt, name: rec.name, model: rec.model, state: done ? "done" : "error", ms: rec.ms, outKB: rec.outKB, bg: rec.bg != null ? rec.bg : null, inBlob: rec.inBlob, outBlob: done ? rec.outBlob : null, exif: rec.exif || null, file: rec.inBlob, inUrl: URL.createObjectURL(rec.inBlob), outUrl: done ? URL.createObjectURL(rec.outBlob) : null, err: null, errKind: null, hidden: false };
+      if (saved === "error") { job.err = rec.err || "Error"; job.errKind = rec.errKind || "server"; }
+      else if (!done) { job.err = "Interrupted before it finished"; job.errKind = "interrupted"; }
+      jobs.push(job);
     } catch (e) {
       warn(`restoring saved result ${rec && rec.id}`, e);
     }
@@ -1871,7 +1960,6 @@ async function restoreFromIDB() {
 
   (async () => {
     for (const job of jobs) {
-      if (job.state !== "done") continue;
       if (!job.outPreview && job.outBlob) job.outPreview = await makePreviewUrl(job.outBlob);
       if (!job.inPreview && job.inBlob) job.inPreview = await makePreviewUrl(job.inBlob);
       swapCardPreviews(job);

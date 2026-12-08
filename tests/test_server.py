@@ -1410,3 +1410,31 @@ def test_feather_only_applies_alongside_hardening(client, monkeypatch):
     assert r.status_code == 200
     px = list(Image.open(io.BytesIO(r.content)).convert("L").tobytes())
     assert all(v in (0, 255) for v in px), "no hardening means no blur either"
+
+
+def test_remove_skips_inference_when_the_client_is_gone(client, monkeypatch):
+    """A cancelled request must not hold the inference lock: the next image in
+    the queue would wait for a result nobody reads."""
+    async def fake_ensure_session(model):
+        return object()
+
+    calls = []
+
+    def fake_remove(img, session=None, **kwargs):
+        calls.append(1)
+        return img.convert("RGBA")
+
+    async def gone(self):
+        return True
+
+    monkeypatch.setattr(server, "ensure_session", fake_ensure_session)
+    monkeypatch.setattr(server, "remove", fake_remove)
+    monkeypatch.setattr(server.Request, "is_disconnected", gone)
+
+    r = client.post(
+        "/remove",
+        files={"image": ("photo.jpg", png_bytes(), "image/png")},
+        data={"model": server.DEFAULT_MODEL},
+    )
+    assert r.status_code == server.CLIENT_CLOSED
+    assert calls == [], "inference must be skipped"

@@ -992,7 +992,7 @@ def test_card_and_sidebar_row_move_together():
     js = script_body()
     upd = _fn(js, "function updateJob(")
     assert "refreshCard(job)" in upd and "refreshSideItem(job)" in upd
-    run = _fn(js, "async function runJob(")
+    run = _fn(js, "async function runJobRequest(")
     assert "refreshCard(job)" not in run, "runJob must go through updateJob()"
     assert run.count("updateJob(job)") >= 2
     side = _fn(js, "function buildSideItem(")
@@ -1020,7 +1020,7 @@ def test_errors_are_classified_by_cause():
     assert 'jobError("offline"' in net
     for kind in ("memory", "input", "offline", "model", "server"):
         assert f"  {kind}: " in js[js.index("const ERROR_HINTS"):], f"no hint for {kind}"
-    run = _fn(js, "async function runJob(")
+    run = _fn(js, "async function runJobRequest(")
     assert 'netFetch("/remove"' in run
     assert "jobError(httpErrorKind(r.status)" in run
 
@@ -1041,4 +1041,46 @@ def test_failed_reprocess_keeps_the_previous_result():
     assert "job.outBlob = null" not in re_, "the old result must survive until replaced"
     pump = js[js.index("async function pump()"): js.index("\nasync function runJob")]
     assert "restorePrevious(job" in pump
-    assert "dropPrevious(job)" in _fn(js, "async function runJob(")
+    assert "dropPrevious(job)" in _fn(js, "async function runJobRequest(")
+
+
+
+# Persistence of failures, timeouts and cancel
+
+
+def test_queued_and_failed_images_survive_a_reload():
+    """Only finished images used to be saved, so a reload silently dropped
+    failed and queued ones along with their originals."""
+    js = script_body()
+    persist = _fn(js, "async function persistJob(")
+    assert 'job.state !== "done"' not in persist, "every state must be saved"
+    assert "errKind" in persist
+    assert "persistJob(job)" in _fn(js, "function enqueue(")
+    pump = js[js.index("async function pump()"): js.index("\nasync function runJob")]
+    assert "persistJob(job)" in pump
+    restore = _fn(js, "async function restoreFromIDB(")
+    assert 'rec.state || "done"' in restore, "old records without a state are done"
+    assert '"interrupted"' in restore, "an unfinished image comes back retryable"
+
+
+def test_requests_can_be_cancelled_and_time_out():
+    js = script_body()
+    run = _fn(js, "async function runJob(")
+    assert "new AbortController()" in run
+    assert 'jobError("timeout"' in run and 'jobError("cancelled"' in run
+    req = _fn(js, "async function runJobRequest(")
+    assert "signal: ctrl.signal" in req
+    assert "PROCESS_TIMEOUT_MS" in req
+    assert 'e.name === "AbortError") throw e' in _fn(js, "async function netFetch("), (
+        "an abort must not be mistaken for a dead server"
+    )
+    wait = _fn(js, "async function waitForModel(")
+    assert "MODEL_STALL_MS" in wait, "a stuck model load must not hang the queue"
+    assert "signal.aborted" in wait
+    assert "cancelJob(job)" in _fn(js, "function pendingFoot(")
+
+
+def test_deleting_the_image_in_flight_aborts_it():
+    js = script_body()
+    assert "j.ctrl.abort()" in _fn(js, "function deleteJob(")
+    assert "j.ctrl.abort()" in _fn(js, "function deleteSession(")

@@ -57,7 +57,7 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1050,8 +1050,18 @@ def _encode_png(out_img: Image.Image, meta: dict | None = None) -> bytes:
     return buf.getvalue()
 
 
+class _ClientGone(Exception):
+    """The browser cancelled the request; the remaining work is pointless."""
+
+
+# Status for a request abandoned by its client (nginx's convention). Nobody
+# reads the response; it only labels the log line.
+CLIENT_CLOSED = 499
+
+
 @app.post("/remove")
 async def remove_background(
+    request: Request,
     image: UploadFile = File(...),
     model: str = Form(DEFAULT_MODEL),
     alpha_matting: bool = Form(False),
@@ -1226,6 +1236,11 @@ async def remove_background(
     t_infer = time.time()
     try:
         async with get_infer_lock():
+            # A request can wait here behind another image. If the user
+            # cancelled it meanwhile, skip the inference instead of holding
+            # the lock for a result nobody will read.
+            if await request.is_disconnected():
+                raise _ClientGone
             out = await run_in_threadpool(
                 remove,
                 work,
@@ -1241,6 +1256,8 @@ async def remove_background(
             # Before the mask is scaled back up: the remap is what decides
             # which pixels are solid, and running it at inference resolution
             # keeps LANCZOS from smearing a hardened edge back into a ramp.
+            if await request.is_disconnected():
+                raise _ClientGone
             if harden_alpha:
                 out = await run_in_threadpool(
                     harden_alpha_channel, out, harden_alpha_low, harden_alpha_high
@@ -1253,6 +1270,9 @@ async def remove_background(
                 out = out.getchannel("A")
             elif rgba_bg:
                 out = await run_in_threadpool(_flatten_onto, out, rgba_bg)
+    except _ClientGone:
+        log.info("  %s cancelled by the client; skipped the rest", image.filename)
+        return Response(status_code=CLIENT_CLOSED)
     except Exception as exc:
         log.exception("Error processing image")
         raise HTTPException(status_code=500, detail=f"Processing error: {exc}")
