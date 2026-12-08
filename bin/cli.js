@@ -37,6 +37,9 @@ const PORT = process.env.PORT || "7860";
 const HOST = process.env.HOST || "127.0.0.1";
 const URL = `http://${HOST}:${PORT}`;
 const APP_NAME = "Kirinuki";   // matches the UI and electron/main.js
+// Tested major of Electron. "latest" let a new major with breaking changes
+// reach users without any change on our side; move this deliberately.
+const ELECTRON_VERSION = "^43";
 
 function log(m) { process.stdout.write(">> " + m + "\n"); }
 function err(m) { process.stderr.write(m + "\n"); }
@@ -292,7 +295,7 @@ function ensureElectron() {
     if (!fs.existsSync(path.join(desktopDir, "package.json"))) {
       fs.writeFileSync(path.join(desktopDir, "package.json"), JSON.stringify({ name: "rbl-desktop", private: true }, null, 2));
     }
-    npmResult = npm(["install", "electron@latest"], { cwd: desktopDir });
+    npmResult = npm(["install", `electron@${ELECTRON_VERSION}`], { cwd: desktopDir });
     electronBin = electronExecutable(desktopDir);
     if (electronBin) return { desktopDir, electronBin };
   }
