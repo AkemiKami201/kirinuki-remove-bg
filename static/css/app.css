@@ -483,7 +483,9 @@
     padding: 2px var(--sp-2); border-radius: var(--r-sm);
   }
   .cell .placeholder { color: var(--text-faint); font-size: var(--fs-sm); }
-  .cell .errmsg { color: var(--err); font-size: var(--fs-sm); text-align: center; padding: 0 var(--sp-4); display: flex; align-items: center; gap: var(--sp-2); }
+  .cell .errmsg { color: var(--err); font-size: var(--fs-sm); text-align: center; padding: 0 var(--sp-4); display: flex; flex-direction: column; align-items: center; gap: var(--sp-2); max-width: 44ch; }
+  .cell .errmsg .err-text { font-weight: 600; }
+  .cell .errmsg .err-hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; }
 
   .card-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); padding: var(--sp-3) var(--sp-4); flex-wrap: wrap; border-top: 1px solid var(--border); background: var(--panel); content-visibility: visible; contain-intrinsic-size: none; }
   .card-foot .grp { display: flex; align-items: center; gap: var(--sp-2); }

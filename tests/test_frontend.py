@@ -586,7 +586,10 @@ def test_reprocessing_one_image_does_not_rebuild_the_list():
 
     start = js.index("function reprocessJob(")
     body = js[start : js.index("\n}", start)]
-    assert "refreshCard(job)" in body, "Reprocess must refresh just its own card"
+    assert "updateJob(job)" in body, "Reprocess must refresh just its own card"
+    upd = js[js.index("function updateJob("):]
+    upd = upd[: upd.index("\n}")]
+    assert "refreshCard(job)" in upd
     assert "renderAll()" not in body, (
         "reprocessing one image must not rebuild the whole list"
     )
@@ -972,3 +975,70 @@ def test_preset_selector_and_format_survive_a_reload():
     assert "EXPORT_FORMATS.includes(state.format)" in load
     assert "isBgValue(state.bg)" in load
     assert 'id="preset-select"' in index_text()
+
+
+# Queue state and failures
+
+
+def _fn(js, name):
+    start = js.index(name)
+    return js[start : js.index("\n}", start)]
+
+
+def test_card_and_sidebar_row_move_together():
+    """The sidebar only redrew when a job finished, so it said "Queued" while
+    the card already said "Processing". Every state change goes through
+    updateJob(), which refreshes both, and the row is replaced in place."""
+    js = script_body()
+    upd = _fn(js, "function updateJob(")
+    assert "refreshCard(job)" in upd and "refreshSideItem(job)" in upd
+    run = _fn(js, "async function runJob(")
+    assert "refreshCard(job)" not in run, "runJob must go through updateJob()"
+    assert run.count("updateJob(job)") >= 2
+    side = _fn(js, "function buildSideItem(")
+    assert 'item.id = "side-" + job.id' in side
+    assert "job.inPreview || job.inUrl" in side, "the sidebar must use the small preview"
+
+
+def test_failed_images_can_be_retried_or_removed():
+    js = script_body()
+    foot = _fn(js, "function errorFoot(")
+    assert "retryJob(job" in foot and "deleteJob(job.id)" in foot
+    assert "canRetry(job)" in foot, "unreadable images get no Retry button"
+    assert 'job.errKind !== "input"' in _fn(js, "function canRetry(")
+    assert 'id="retry-failed"' in index_text()
+    assert '$("retry-failed").addEventListener("click", retryFailed)' in js
+
+
+def test_errors_are_classified_by_cause():
+    """A memory refusal, a bad file and a dead server need different advice."""
+    js = script_body()
+    kinds = _fn(js, "function httpErrorKind(")
+    assert "status === 507" in kinds and '"memory"' in kinds
+    assert '"input"' in kinds
+    net = _fn(js, "async function netFetch(")
+    assert 'jobError("offline"' in net
+    for kind in ("memory", "input", "offline", "model", "server"):
+        assert f"  {kind}: " in js[js.index("const ERROR_HINTS"):], f"no hint for {kind}"
+    run = _fn(js, "async function runJob(")
+    assert 'netFetch("/remove"' in run
+    assert "jobError(httpErrorKind(r.status)" in run
+
+
+def test_queue_pauses_when_the_server_is_gone():
+    """Without a server every queued image would fail in turn and each would
+    raise its own toast."""
+    js = script_body()
+    pump = js[js.index("async function pump()"): js.index("\nasync function runJob")]
+    assert 'if (kind === "offline") { queuePaused = true; break; }' in pump
+    assert "failed.length > 1" in pump, "several failures must be reported once"
+
+
+def test_failed_reprocess_keeps_the_previous_result():
+    js = script_body()
+    re_ = _fn(js, "function reprocessJob(")
+    assert "job.prev = {" in re_
+    assert "job.outBlob = null" not in re_, "the old result must survive until replaced"
+    pump = js[js.index("async function pump()"): js.index("\nasync function runJob")]
+    assert "restorePrevious(job" in pump
+    assert "dropPrevious(job)" in _fn(js, "async function runJob(")
