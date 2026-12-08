@@ -340,6 +340,7 @@ function switchView(name) {
   document.querySelectorAll(".nav-tab").forEach(t => t.classList.toggle("active", t.dataset.view === name));
   $("view-editor").hidden = name !== "editor";
   $("view-models").hidden = name !== "models";
+  $("view-settings").hidden = name !== "settings";
 
   if (name === "models") startModelsPolling(); else stopModelsPolling();
 }
@@ -456,15 +457,20 @@ async function refreshMemory() {
 function updateMemoryWarning() {
   const el = $("mem-warn");
   if (!el) return;
+  el.hidden = true;
   const budget = memoryBudgetMb();
-  if (budget == null || !selectedModel) { el.hidden = true; return; }
-  const need = estimatePeakMb(
-    selectedModel, $("vm-enabled").checked, $("dc-enabled").checked, $("am-enabled").checked
-  );
-  if (need <= budget) { el.hidden = true; return; }
-  el.hidden = false;
-  el.textContent = `Needs about ${(need / 1024).toFixed(1)} GB, but only `
-    + `${(budget / 1024).toFixed(1)} GB is usable — this will be refused`;
+  if (budget != null && selectedModel) {
+    const need = estimatePeakMb(
+      selectedModel, $("vm-enabled").checked, $("dc-enabled").checked, $("am-enabled").checked
+    );
+    if (need > budget) {
+      el.hidden = false;
+      el.textContent = `Needs about ${(need / 1024).toFixed(1)} GB, but only `
+        + `${(budget / 1024).toFixed(1)} GB is usable — this will be refused`;
+    }
+  }
+  // The warning lives on the Settings page; flag it in the editor's summary too.
+  updateActiveSummary();
 }
 
 async function refreshMemoryWarning() {
@@ -472,10 +478,12 @@ async function refreshMemoryWarning() {
   updateMemoryWarning();
 }
 
-//  Refinement preferences
+//  Settings (persisted across sessions)
 const REFINE_KEY = "rmbg-refinements";
-const REFINE_CHECKS = ["vm-enabled", "am-enabled", "dc-enabled", "pp-enabled", "ha-enabled", "ex-webp-lossless"];
-const REFINE_NUMS = ["am-fg", "am-bg", "am-erode", "ha-low", "ha-high", "ha-feather", "ex-quality"];
+// vm-enabled and am-enabled are radios in the "edge-mode" group, so .checked
+// still reads as "this refinement is on".
+const REFINE_CHECKS = ["vm-enabled", "am-enabled", "dc-enabled", "pp-enabled", "ha-enabled", "srvbg-enabled", "ex-webp-lossless", "trim-enabled"];
+const REFINE_NUMS = ["am-fg", "am-bg", "am-erode", "ha-low", "ha-high", "ha-feather", "ex-quality", "trim-pad"];
 
 function saveRefinements() {
   const state = {};
@@ -497,33 +505,93 @@ function loadRefinements() {
   for (const id of REFINE_NUMS) {
     if (state[id] != null && state[id] !== "") $(id).value = state[id];
   }
-  // A stored pair from an older build could break this rule, and the server
-  // rejects both at once.
-  if ($("vm-enabled").checked) $("am-enabled").checked = false;
+  // An older build stored ViTMatte and alpha matting as independent boxes;
+  // ViTMatte wins, as it did there.
+  if (state["vm-enabled"] === true) $("vm-enabled").checked = true;
+  ensureEdgeMode();
+}
+
+// Unchecking a radio from code leaves the group empty; fall back to "None".
+function ensureEdgeMode() {
+  if (!$("vm-enabled").checked && !$("am-enabled").checked) $("edge-none").checked = true;
 }
 
 function syncRefinementOptions() {
-  const vm = $("vm-enabled").checked;
-  const amRow = $("am-enabled").closest(".row");
-  $("am-enabled").disabled = vm;
-  ["am-fg", "am-bg", "am-erode"].forEach(id => { $(id).disabled = vm || !$("am-enabled").checked; });
-  amRow.classList.toggle("disabled", vm);
-  const ha = $("ha-enabled").checked;
-  ["ha-low", "ha-high", "ha-feather"].forEach(id => { $(id).disabled = !ha; });
+  $("am-params").hidden = !$("am-enabled").checked;
+  $("ha-params").hidden = !$("ha-enabled").checked;
+  $("trim-params").hidden = !$("trim-enabled").checked;
 }
-$("vm-enabled").addEventListener("change", () => { if ($("vm-enabled").checked) $("am-enabled").checked = false; syncRefinementOptions(); refreshMemoryWarning(); });
-$("am-enabled").addEventListener("change", () => { syncRefinementOptions(); refreshMemoryWarning(); });
-$("dc-enabled").addEventListener("change", refreshMemoryWarning);
-$("ha-enabled").addEventListener("change", syncRefinementOptions);
-for (const id of [...REFINE_CHECKS, ...REFINE_NUMS]) {
-  $(id).addEventListener("change", saveRefinements);
+
+// The editor shows what is switched on, so a setting changed on the Settings
+// page and forgotten cannot silently change results.
+function activeSettingsSummary() {
+  const parts = [];
+  if ($("vm-enabled").checked) parts.push("ViTMatte edges");
+  else if ($("am-enabled").checked) parts.push("Alpha matting");
+  if ($("dc-enabled").checked) parts.push("No halo");
+  if ($("pp-enabled").checked) parts.push("Speckle clean-up");
+  if ($("ha-enabled").checked) parts.push("Solid thin parts");
+  if ($("srvbg-enabled").checked) parts.push("Server background");
+  if ($("trim-enabled").checked) {
+    const pad = parseInt($("trim-pad").value, 10) || 0;
+    parts.push(pad ? `Trim + ${pad} px` : "Trim");
+  }
+  const fmt = $("dl-format").value;
+  if (fmt === "webp" && $("ex-webp-lossless").checked) parts.push("Lossless WEBP");
+  else if (fmt !== "png") parts.push(`${fmt.toUpperCase()} quality ${Math.round(exportQuality(fmt) * 100)}`);
+  return parts;
 }
-$("trim-enabled").addEventListener("change", updateMetadataNote);
-$("srvbg-enabled").addEventListener("change", updateMetadataNote);
-$("dl-format").addEventListener("change", updateMetadataNote);
+
+function updateActiveSummary() {
+  const parts = activeSettingsSummary();
+  const lowMemory = !$("mem-warn").hidden;
+  if (lowMemory) parts.unshift("Not enough free memory");
+  $("active-opts-text").textContent = parts.length ? parts.join(" \u00b7 ") : "Defaults";
+  $("active-opts").classList.toggle("warn", lowMemory);
+}
+
+function refreshSettingsUi() {
+  ensureEdgeMode();
+  syncRefinementOptions();
+  updateMetadataNote();
+  updateActiveSummary();
+}
+
+// Defaults come from the markup itself, so there is one place to change them.
+function resetSection(name) {
+  const sec = $("sec-" + name);
+  if (name === "appearance") { setTheme("system"); return; }
+  for (const el of sec.querySelectorAll("input")) {
+    if (el.type === "checkbox" || el.type === "radio") el.checked = el.defaultChecked;
+    else el.value = el.defaultValue;
+  }
+  saveRefinements();
+  refreshSettingsUi();
+  refreshMemoryWarning();
+  toast(`${name[0].toUpperCase() + name.slice(1)} settings reset`, "ok");
+}
+
+function showSettingsSection(name) {
+  for (const t of document.querySelectorAll(".set-tab")) t.classList.toggle("active", t.dataset.sec === name);
+  for (const sec of document.querySelectorAll(".set-sec")) sec.hidden = sec.dataset.sec !== name;
+}
+
+for (const t of document.querySelectorAll(".set-tab")) {
+  t.addEventListener("click", () => showSettingsSection(t.dataset.sec));
+}
+for (const b of document.querySelectorAll(".set-reset")) {
+  b.addEventListener("click", () => resetSection(b.dataset.reset));
+}
+$("view-settings").addEventListener("change", (e) => {
+  if (!e.target.matches("input")) return;
+  saveRefinements();
+  refreshSettingsUi();
+  if (e.target.name === "edge-mode" || e.target.id === "dc-enabled") refreshMemoryWarning();
+});
+$("dl-format").addEventListener("change", () => { updateMetadataNote(); updateActiveSummary(); });
+$("open-settings").addEventListener("click", () => switchView("settings"));
 loadRefinements();
-syncRefinementOptions();
-updateMetadataNote();
+refreshSettingsUi();
 
 //  Drag & drop / paste
 const drop = $("drop"), fileInput = $("file");

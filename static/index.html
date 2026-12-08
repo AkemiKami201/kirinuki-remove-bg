@@ -23,6 +23,7 @@
   <nav class="nav">
     <button class="nav-tab active" data-view="editor">Remove background</button>
     <button class="nav-tab" data-view="models">Models</button>
+    <button class="nav-tab" data-view="settings">Settings</button>
   </nav>
   <div class="head-right">
     <div class="theme-switch" role="group" aria-label="Colour theme">
@@ -83,45 +84,11 @@
 
       <div class="bg-picker" id="global-bg"><span class="lbl">Default result background:</span></div>
 
-      <details>
-        <summary>Advanced options (edge refinement)</summary>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="vm-enabled" /> ViTMatte edge refinement (best edges, downloads ~114 MB once)</label>
-          <span class="opt-warn" id="mem-warn" hidden></span>
-          <label class="toggle"><input type="checkbox" id="dc-enabled" /> Remove background colour from the edge (no halo)</label>
-          <label class="toggle"><input type="checkbox" id="pp-enabled" /> Clean up mask speckle</label>
-        </div>
-        <p class="opt-note">ViTMatte turns the hard mask into a real alpha channel with a network. Better on fine detail than the classic alpha matting below, and it cannot fail to converge. Both do the same job, so only one can be on at a time. It roughly triples peak memory, so on a machine with little RAM free it can be refused - the server checks before starting.</p>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="am-enabled" /> Classic alpha matting (better for hair / fine edges, slower)</label>
-          <label>FG threshold <input type="number" id="am-fg" value="240" min="0" max="255" /></label>
-          <label>BG threshold <input type="number" id="am-bg" value="10" min="0" max="255" /></label>
-          <label>Erode <input type="number" id="am-erode" value="10" min="0" max="50" /></label>
-        </div>
-        <p class="opt-note">Lower the erode value (2-5) for parts with thin structures or narrow gaps: the default of 10 eats fine detail before refining.</p>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="ha-enabled" /> Solid edges for thin opaque parts (springs, wire, threads)</label>
-          <label>From <input type="number" id="ha-low" value="10" min="0" max="255" /></label>
-          <label>To <input type="number" id="ha-high" value="90" min="1" max="255" /></label>
-          <label>Soften <input type="number" id="ha-feather" value="1.5" min="0" max="10" step="0.5" /></label>
-        </div>
-        <p class="opt-note">Parts thinner than a pixel of the model's input never reach full opacity, so a spring coil comes out as a faint cloud. This pushes those part-transparent pixels back to solid. Lower "To" (around 75) if thin parts are still faint, raise it if bits of background turn solid. It flattens genuine transparency, so turn it off for glass, lenses or anything translucent. "Soften" then blurs the edge back to a smooth outline - without it the cut-out looks stepped on a solid background when zoomed in; raise it if the edge still looks hard, set 0 to keep it sharp.</p>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="trim-enabled" /> Trim to content on export (remove the empty margin)</label>
-          <label>Padding <input type="number" id="trim-pad" value="0" min="0" max="200" /></label>
-        </div>
-        <p class="opt-note">Crops each exported image to the subject's bounding box, which is what most product catalogues expect. Padding keeps a margin of that many pixels around it. Applies to downloads only - the result on screen is untouched.</p>
-        <div class="row">
-          <label>JPG / WEBP quality <input type="number" id="ex-quality" value="92" min="50" max="100" /></label>
-          <label class="toggle"><input type="checkbox" id="ex-webp-lossless" /> Lossless WEBP</label>
-        </div>
-        <p class="opt-note">Applies to every download, single or batch. 92 is visually clean at a sensible size; 100 is the largest file the lossy encoder makes. Lossless WEBP keeps every pixel exactly, including soft transparent edges, and is usually smaller than the same PNG. PNG is always lossless and ignores both.</p>
-        <div class="row">
-          <label class="toggle"><input type="checkbox" id="srvbg-enabled" /> Apply the background on the server (keeps EXIF, colour profile and DPI)</label>
-        </div>
-        <p class="opt-note">Normally the background is painted in the browser, which rebuilds the image and loses its metadata. Applying it here bakes it in during processing instead, so a white catalogue background keeps the camera data. The result arrives already flattened, so it is no longer transparent.</p>
-        <p class="opt-note" id="meta-note"></p>
-      </details>
+      <div class="active-opts" id="active-opts">
+        <span class="ao-lbl">Settings:</span>
+        <span class="ao-text" id="active-opts-text"></span>
+        <button type="button" class="ao-edit" id="open-settings">Edit</button>
+      </div>
     </div>
 
     <div class="results" id="results">
@@ -144,6 +111,130 @@
     </div>
   </div>
 </div><!-- /view-models -->
+
+<div class="view" id="view-settings" hidden>
+  <div class="settings-page">
+    <nav class="set-nav" aria-label="Settings sections">
+      <button type="button" class="set-tab active" data-sec="processing">Processing</button>
+      <button type="button" class="set-tab" data-sec="export">Export</button>
+      <button type="button" class="set-tab" data-sec="appearance">Appearance</button>
+    </nav>
+    <div class="set-body">
+
+      <section class="set-sec" id="sec-processing" data-sec="processing">
+        <div class="set-head">
+          <h2>Processing</h2>
+          <button type="button" class="set-reset" data-reset="processing">Reset to defaults</button>
+        </div>
+        <p class="lead">Applies to images processed from now on. Results already on screen keep the settings they were made with.</p>
+
+        <div class="set-group">
+          <h3>Edge refinement</h3>
+          <label class="choice"><input type="radio" name="edge-mode" id="edge-none" checked />
+            <span><b>None</b><small>Fastest. Uses the model's mask as it comes.</small></span></label>
+          <label class="choice"><input type="radio" name="edge-mode" id="vm-enabled" />
+            <span><b>ViTMatte</b><small>Best edges on hair and fine detail. Downloads ~114 MB once.</small></span></label>
+          <label class="choice"><input type="radio" name="edge-mode" id="am-enabled" />
+            <span><b>Classic alpha matting</b><small>Older method for hair and soft edges. Slower.</small></span></label>
+          <div class="sub" id="am-params" hidden>
+            <label>FG threshold <input type="number" id="am-fg" value="240" min="0" max="255" /></label>
+            <label>BG threshold <input type="number" id="am-bg" value="10" min="0" max="255" /></label>
+            <label>Erode <input type="number" id="am-erode" value="10" min="0" max="50" /></label>
+          </div>
+          <span class="opt-warn" id="mem-warn" hidden></span>
+          <details class="more">
+            <summary>More</summary>
+            <p>ViTMatte turns the hard mask into a real alpha channel with a network. It is better on fine detail than classic alpha matting and cannot fail to converge. It roughly triples peak memory, so on a machine with little RAM free it can be refused - the server checks before starting.</p>
+            <p>For classic alpha matting, lower Erode (2-5) for parts with thin structures or narrow gaps: the default of 10 eats fine detail before refining.</p>
+          </details>
+        </div>
+
+        <div class="set-group">
+          <h3>Clean-up</h3>
+          <label class="toggle"><input type="checkbox" id="dc-enabled" />
+            <span><b>Remove background colour from the edge</b><small>Stops a halo of the old background around the subject.</small></span></label>
+          <label class="toggle"><input type="checkbox" id="pp-enabled" />
+            <span><b>Clean up mask speckle</b><small>Removes small stray specks and holes in the mask.</small></span></label>
+        </div>
+
+        <div class="set-group">
+          <h3>Thin opaque parts</h3>
+          <label class="toggle"><input type="checkbox" id="ha-enabled" />
+            <span><b>Solid edges for thin parts</b><small>Springs, wire, threads. Turn off for glass or anything translucent.</small></span></label>
+          <div class="sub" id="ha-params" hidden>
+            <label>From <input type="number" id="ha-low" value="10" min="0" max="255" /></label>
+            <label>To <input type="number" id="ha-high" value="90" min="1" max="255" /></label>
+            <label>Soften <input type="number" id="ha-feather" value="1.5" min="0" max="10" step="0.5" /></label>
+          </div>
+          <details class="more">
+            <summary>More</summary>
+            <p>Parts thinner than a pixel of the model's input never reach full opacity, so a spring coil comes out as a faint cloud. This pushes those part-transparent pixels back to solid. Lower "To" (around 75) if thin parts are still faint, raise it if bits of background turn solid.</p>
+            <p>"Soften" then blurs the edge back to a smooth outline - without it the cut-out looks stepped on a solid background when zoomed in. Raise it if the edge still looks hard, set 0 to keep it sharp.</p>
+          </details>
+        </div>
+
+        <div class="set-group">
+          <h3>Background</h3>
+          <label class="toggle"><input type="checkbox" id="srvbg-enabled" />
+            <span><b>Apply the background during processing</b><small>Keeps EXIF, colour profile and DPI. The result is no longer transparent.</small></span></label>
+          <details class="more">
+            <summary>More</summary>
+            <p>Normally the background is painted in the browser, which rebuilds the image and loses its metadata. This bakes it in on the server instead, so a white catalogue background keeps the camera data.</p>
+          </details>
+        </div>
+      </section>
+
+      <section class="set-sec" id="sec-export" data-sec="export" hidden>
+        <div class="set-head">
+          <h2>Export</h2>
+          <button type="button" class="set-reset" data-reset="export">Reset to defaults</button>
+        </div>
+        <p class="lead">Applies to every download, single or batch. The result on screen is untouched.</p>
+
+        <div class="set-group">
+          <h3>Quality</h3>
+          <div class="field">
+            <label for="ex-quality"><b>JPG / WEBP quality</b><small>50-100. 92 is visually clean at a sensible size.</small></label>
+            <input type="number" id="ex-quality" value="92" min="50" max="100" />
+          </div>
+          <label class="toggle"><input type="checkbox" id="ex-webp-lossless" />
+            <span><b>Lossless WEBP</b><small>Keeps every pixel exactly. Usually smaller than the same PNG.</small></span></label>
+          <p class="hint-line">PNG is always lossless and ignores both.</p>
+        </div>
+
+        <div class="set-group">
+          <h3>Trim</h3>
+          <label class="toggle"><input type="checkbox" id="trim-enabled" />
+            <span><b>Trim to content</b><small>Crops each image to the subject, as most product catalogues expect.</small></span></label>
+          <div class="sub" id="trim-params" hidden>
+            <label>Padding (px) <input type="number" id="trim-pad" value="0" min="0" max="200" /></label>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <h3>Metadata</h3>
+          <p class="hint-line" id="meta-note"></p>
+        </div>
+      </section>
+
+      <section class="set-sec" id="sec-appearance" data-sec="appearance" hidden>
+        <div class="set-head">
+          <h2>Appearance</h2>
+          <button type="button" class="set-reset" data-reset="appearance">Reset to defaults</button>
+        </div>
+        <div class="set-group">
+          <h3>Theme</h3>
+          <div class="theme-switch labelled" role="group" aria-label="Colour theme">
+            <button type="button" class="theme-opt" data-theme-choice="light">Light</button>
+            <button type="button" class="theme-opt" data-theme-choice="system">System</button>
+            <button type="button" class="theme-opt" data-theme-choice="dark">Dark</button>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+</div><!-- /view-settings -->
 
 </div><!-- /app-main -->
 

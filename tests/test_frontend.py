@@ -896,3 +896,50 @@ def test_a_full_quota_is_flagged_before_the_work_not_after():
     start = js.index("async function warnIfStorageNearlyFull(")
     body = js[start : js.index("\n}", start)]
     assert "storageUsage()" in body and "toast(" in body
+
+
+# Settings page
+
+
+def test_settings_live_on_their_own_page():
+    """Processing and export options moved out of the editor into a Settings
+    view; the editor keeps only a summary that links there."""
+    html = index_text()
+    js = script_body()
+    assert 'data-view="settings"' in html
+    assert 'id="view-settings"' in html
+    assert '$("view-settings").hidden = name !== "settings"' in js
+    editor = html[html.index('id="view-editor"'):html.index("<!-- /view-editor -->")]
+    for control in ("vm-enabled", "ex-quality", "trim-enabled", "srvbg-enabled"):
+        assert f'id="{control}"' not in editor, f"{control} should be on the Settings page"
+    assert 'id="active-opts-text"' in editor
+    assert 'id="open-settings"' in editor
+
+
+def test_edge_refinement_is_a_single_choice():
+    """ViTMatte and classic alpha matting do the same job and the server
+    rejects both at once, so they are one radio group, not two checkboxes."""
+    html = index_text()
+    for rid in ("edge-none", "vm-enabled", "am-enabled"):
+        tag = html[html.index(f'id="{rid}"') - 60: html.index(f'id="{rid}"')]
+        assert 'type="radio" name="edge-mode"' in tag, f"{rid} must be in the edge-mode group"
+
+
+def test_every_settings_section_can_be_reset():
+    html = index_text()
+    sections = re.findall(r'class="set-sec" id="sec-(\w+)"', html)
+    assert sections, "no settings sections found"
+    for name in sections:
+        assert f'data-reset="{name}"' in html, f"section {name} has no reset button"
+
+
+def test_low_memory_warning_reaches_the_editor_summary():
+    """The memory warning sits on the Settings page; without echoing it in the
+    editor a run would be refused with no visible reason."""
+    js = script_body()
+    body = js[js.index("function updateActiveSummary("):]
+    body = body[: body.index("\n}")]
+    assert '$("mem-warn").hidden' in body
+    warn_fn = js[js.index("function updateMemoryWarning("):]
+    warn_fn = warn_fn[: warn_fn.index("\n}")]
+    assert "updateActiveSummary()" in warn_fn
