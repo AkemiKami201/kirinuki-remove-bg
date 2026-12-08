@@ -943,3 +943,32 @@ def test_low_memory_warning_reaches_the_editor_summary():
     warn_fn = js[js.index("function updateMemoryWarning("):]
     warn_fn = warn_fn[: warn_fn.index("\n}")]
     assert "updateActiveSummary()" in warn_fn
+
+
+def test_presets_are_complete_states():
+    """A preset resets every setting it does not name, so applying one after
+    another never inherits leftovers; and it only names real controls."""
+    js = script_body()
+    html = index_text()
+    body = js[js.index("function presetState("):]
+    body = body[: body.index("\n}")]
+    assert "defaultChecked" in body and "defaultValue" in body
+    block = js[js.index("const PRESETS = {"):js.index("function presetState(")]
+    for control in re.findall(r'"([a-z]+-[a-z-]+)":', block):
+        assert f'id="{control}"' in html, f"preset names unknown control {control}"
+    for fmt in re.findall(r'format: "(\w+)"', block):
+        assert f'<option value="{fmt}">' in html, f"preset uses unknown format {fmt}"
+
+
+def test_preset_selector_and_format_survive_a_reload():
+    """Presets set the download format and background, so both must persist
+    or the preset no longer matches after a reload."""
+    js = script_body()
+    save = js[js.index("function saveRefinements("):]
+    save = save[: save.index("\n}")]
+    assert "state.format" in save and "state.bg" in save
+    load = js[js.index("function loadRefinements("):]
+    load = load[: load.index("\n}")]
+    assert "EXPORT_FORMATS.includes(state.format)" in load
+    assert "isBgValue(state.bg)" in load
+    assert 'id="preset-select"' in index_text()

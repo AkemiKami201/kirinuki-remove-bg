@@ -332,6 +332,8 @@
   }
   .active-opts .ao-edit:hover { background: var(--accent-weak); border-color: transparent; }
   .active-opts.warn .ao-text { color: var(--warn); }
+  .active-opts .ao-preset { display: flex; align-items: center; gap: var(--sp-2); flex: 0 0 auto; margin-right: var(--sp-3); }
+  .active-opts .ao-preset select { padding-top: 2px; padding-bottom: 2px; font-size: var(--fs-sm); }
 
   /* Settings page */
   .settings-page { flex: 1 1 auto; display: flex; min-height: 0; }
@@ -382,6 +384,19 @@
   .set-group .hint-line { margin: 0; color: var(--text-faint); font-size: var(--fs-sm); line-height: 1.6; }
   .theme-switch.labelled { align-self: flex-start; }
   .theme-switch.labelled .theme-opt { width: auto; height: auto; padding: 4px var(--sp-4); font-size: var(--fs-sm); }
+
+  .preset-list { display: flex; flex-direction: column; gap: var(--sp-4); }
+  .preset-card {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-5);
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-lg);
+    padding: var(--sp-5); transition: border-color 0.15s;
+  }
+  .preset-card:hover { border-color: var(--border-strong); }
+  .preset-card.active { border-color: var(--accent-line); background: var(--accent-faint); }
+  .preset-card .pc-title { display: flex; align-items: center; gap: var(--sp-3); font-size: var(--fs-lg); font-weight: 650; letter-spacing: -0.01em; }
+  .preset-card .pc-tag { font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em; color: var(--accent); background: var(--accent-weak); border-radius: var(--r-sm); padding: 2px var(--sp-2); }
+  .preset-card .pc-desc { color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.55; margin-top: 2px; max-width: 60ch; }
+  .preset-card button { flex: 0 0 auto; }
 
   details.more { font-size: var(--fs-sm); }
   details.more summary {

@@ -396,11 +396,19 @@ function buildSwatches(container, current, onPick, small) {
 }
 function buildGlobalSwatches() {
   buildSwatches($("global-bg"), resultBg, (bg, live) => {
-    resultBg = bg;
-    if (!live) buildGlobalSwatches();
-    for (const j of jobs) if (j.state === "done") paintCardBackdrop(j);
-    updateMetadataNote();
+    if (live) {
+      resultBg = bg;
+      for (const j of jobs) if (j.state === "done") paintCardBackdrop(j);
+    } else setGlobalBg(bg);
   }, false);
+}
+function setGlobalBg(bg) {
+  resultBg = bg;
+  buildGlobalSwatches();
+  for (const j of jobs) if (j.state === "done") paintCardBackdrop(j);
+  updateMetadataNote();
+  saveRefinements();
+  updateActiveSummary();
 }
 function effectiveBg(job) { return job.bg != null ? job.bg : resultBg; }
 
@@ -489,6 +497,8 @@ function saveRefinements() {
   const state = {};
   for (const id of REFINE_CHECKS) state[id] = $(id).checked;
   for (const id of REFINE_NUMS) state[id] = $(id).value;
+  state.format = $("dl-format").value;
+  state.bg = resultBg;
   try { localStorage.setItem(REFINE_KEY, JSON.stringify(state)); }
   catch (e) { warn("saving refinement options", e); }
 }
@@ -505,11 +515,16 @@ function loadRefinements() {
   for (const id of REFINE_NUMS) {
     if (state[id] != null && state[id] !== "") $(id).value = state[id];
   }
+  if (EXPORT_FORMATS.includes(state.format)) $("dl-format").value = state.format;
+  if (isBgValue(state.bg)) resultBg = state.bg;
   // An older build stored ViTMatte and alpha matting as independent boxes;
   // ViTMatte wins, as it did there.
   if (state["vm-enabled"] === true) $("vm-enabled").checked = true;
   ensureEdgeMode();
 }
+
+const EXPORT_FORMATS = ["png", "webp", "jpg"];
+function isBgValue(v) { return v === "checker" || (typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v)); }
 
 // Unchecking a radio from code leaves the group empty; fall back to "None".
 function ensureEdgeMode() {
@@ -520,6 +535,92 @@ function syncRefinementOptions() {
   $("am-params").hidden = !$("am-enabled").checked;
   $("ha-params").hidden = !$("ha-enabled").checked;
   $("trim-params").hidden = !$("trim-enabled").checked;
+}
+
+//  Presets
+// Each preset is a complete state: anything it does not name goes back to the
+// default in the markup, so applying one never inherits leftovers.
+const PRESETS = {
+  standard: {
+    title: "Standard",
+    desc: "The defaults. Transparent PNG, no extra refinement. Fast and right for most images.",
+    format: "png", bg: "checker", settings: {},
+  },
+  catalogue: {
+    title: "Product catalogue",
+    desc: "White background, trimmed with a 20 px margin, JPG. The background is applied on the server, so camera data is kept.",
+    format: "jpg", bg: "#ffffff",
+    settings: { "dc-enabled": true, "pp-enabled": true, "srvbg-enabled": true, "trim-enabled": true, "trim-pad": "20" },
+  },
+  portrait: {
+    title: "Hair & portraits",
+    desc: "ViTMatte edges and halo removal for hair, fur and soft outlines. Transparent PNG. Slower and needs more memory.",
+    format: "png", bg: "checker",
+    settings: { "vm-enabled": true, "dc-enabled": true },
+  },
+  parts: {
+    title: "Thin parts",
+    desc: "Solid edges for springs, wire and threads, plus halo removal. Transparent PNG. Not for glass or translucent objects.",
+    format: "png", bg: "checker",
+    settings: { "ha-enabled": true, "dc-enabled": true },
+  },
+};
+
+function presetState(key) {
+  const p = PRESETS[key], state = {};
+  for (const id of REFINE_CHECKS) state[id] = $(id).defaultChecked;
+  for (const id of REFINE_NUMS) state[id] = $(id).defaultValue;
+  return Object.assign(state, p.settings);
+}
+
+function matchingPreset() {
+  for (const key of Object.keys(PRESETS)) {
+    const p = PRESETS[key], want = presetState(key);
+    if ($("dl-format").value !== p.format || resultBg !== p.bg) continue;
+    if (REFINE_CHECKS.some(id => $(id).checked !== want[id])) continue;
+    if (REFINE_NUMS.some(id => Number($(id).value) !== Number(want[id]))) continue;
+    return key;
+  }
+  return null;
+}
+
+function applyPreset(key) {
+  const p = PRESETS[key];
+  if (!p) return;
+  const want = presetState(key);
+  for (const id of REFINE_CHECKS) $(id).checked = want[id];
+  for (const id of REFINE_NUMS) $(id).value = want[id];
+  $("dl-format").value = p.format;
+  setGlobalBg(p.bg);
+  refreshSettingsUi();
+  refreshMemoryWarning();
+  toast(`${p.title} preset applied`, "ok");
+}
+
+function renderPresets() {
+  const list = $("preset-list");
+  list.innerHTML = "";
+  const active = matchingPreset();
+  for (const [key, p] of Object.entries(PRESETS)) {
+    const card = document.createElement("div");
+    card.className = "preset-card" + (key === active ? " active" : "");
+    card.innerHTML = `<div class="pc-text"><div class="pc-title">${esc(p.title)}${key === active ? '<span class="pc-tag">Active</span>' : ""}</div><div class="pc-desc">${esc(p.desc)}</div></div>`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = key === active ? "Applied" : "Apply";
+    btn.disabled = key === active;
+    btn.addEventListener("click", () => applyPreset(key));
+    card.appendChild(btn);
+    list.appendChild(card);
+  }
+}
+
+function syncPresetSelect() {
+  const sel = $("preset-select");
+  if (sel.options.length === 1) {
+    for (const [key, p] of Object.entries(PRESETS)) sel.add(new Option(p.title, key));
+  }
+  sel.value = matchingPreset() || "custom";
 }
 
 // The editor shows what is switched on, so a setting changed on the Settings
@@ -548,6 +649,8 @@ function updateActiveSummary() {
   if (lowMemory) parts.unshift("Not enough free memory");
   $("active-opts-text").textContent = parts.length ? parts.join(" \u00b7 ") : "Defaults";
   $("active-opts").classList.toggle("warn", lowMemory);
+  syncPresetSelect();
+  renderPresets();
 }
 
 function refreshSettingsUi() {
@@ -561,6 +664,7 @@ function refreshSettingsUi() {
 function resetSection(name) {
   const sec = $("sec-" + name);
   if (name === "appearance") { setTheme("system"); return; }
+  if (name === "presets") { applyPreset("standard"); return; }
   for (const el of sec.querySelectorAll("input")) {
     if (el.type === "checkbox" || el.type === "radio") el.checked = el.defaultChecked;
     else el.value = el.defaultValue;
@@ -588,7 +692,8 @@ $("view-settings").addEventListener("change", (e) => {
   refreshSettingsUi();
   if (e.target.name === "edge-mode" || e.target.id === "dc-enabled") refreshMemoryWarning();
 });
-$("dl-format").addEventListener("change", () => { updateMetadataNote(); updateActiveSummary(); });
+$("dl-format").addEventListener("change", () => { saveRefinements(); updateMetadataNote(); updateActiveSummary(); });
+$("preset-select").addEventListener("change", (e) => applyPreset(e.target.value));
 $("open-settings").addEventListener("click", () => switchView("settings"));
 loadRefinements();
 refreshSettingsUi();
