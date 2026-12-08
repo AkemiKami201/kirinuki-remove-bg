@@ -519,6 +519,37 @@ async function refreshMemory() {
   } catch (e) { warn("refreshing memory figures", e); }
 }
 
+let memRefreshing = null;
+function refreshMemoryWarning() {
+  // Coalesce overlapping calls (focus + timer + a settings change at once).
+  if (!memRefreshing) {
+    memRefreshing = refreshMemory()
+      .then(updateMemoryWarning)
+      .finally(() => { memRefreshing = null; });
+  }
+  return memRefreshing;
+}
+
+// Memory freed elsewhere (closing other apps) should clear the warning without
+// a reload: re-check when the window regains focus, and poll only while the
+// warning is showing and the page is visible.
+const MEM_WARN_POLL_MS = 30000;
+let memWarnTimer = null;
+function syncMemoryWarnPolling() {
+  const el = $("mem-warn");
+  const want = !!el && !el.hidden && !document.hidden;
+  if (want && memWarnTimer == null) {
+    memWarnTimer = setInterval(refreshMemoryWarning, MEM_WARN_POLL_MS);
+  } else if (!want && memWarnTimer != null) {
+    clearInterval(memWarnTimer); memWarnTimer = null;
+  }
+}
+window.addEventListener("focus", () => { refreshMemoryWarning(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) syncMemoryWarnPolling();
+  else refreshMemoryWarning();
+});
+
 function updateMemoryWarning() {
   const el = $("mem-warn");
   if (!el) return;
@@ -536,11 +567,7 @@ function updateMemoryWarning() {
   }
   // The warning lives on the Settings page; flag it in the editor's summary too.
   updateActiveSummary();
-}
-
-async function refreshMemoryWarning() {
-  await refreshMemory();
-  updateMemoryWarning();
+  syncMemoryWarnPolling();
 }
 
 //  Settings (persisted across sessions)

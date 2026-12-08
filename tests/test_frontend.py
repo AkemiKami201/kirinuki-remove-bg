@@ -524,6 +524,28 @@ def test_memory_figures_are_refreshed_before_warning():
     )
 
 
+def test_memory_warning_clears_without_a_reload():
+    """Freeing memory by closing other applications left the warning on screen
+    until the page was reloaded or the model changed."""
+    js = script_body()
+    body = js[js.index("function syncMemoryWarnPolling("):]
+    body = body[:body.index("\n}\n")]
+    assert "setInterval(refreshMemoryWarning" in body
+    assert "clearInterval(memWarnTimer)" in body, "polling must stop once the warning is gone"
+    assert "el.hidden" in body and "document.hidden" in body, (
+        "poll only while the warning shows and the page is visible"
+    )
+    assert 'window.addEventListener("focus", () => { refreshMemoryWarning(); })' in js
+    refresh = js[js.index("function refreshMemoryWarning("):]
+    refresh = refresh[:refresh.index("\n}\n")]
+    assert "memRefreshing" in refresh, "overlapping refreshes must share one request"
+    update = js[js.index("function updateMemoryWarning("):]
+    update = update[:update.index("\n}\n")]
+    assert "syncMemoryWarnPolling()" in update, (
+        "every path that shows the warning, including the first load, must start polling"
+    )
+
+
 def test_backdrop_change_does_not_rebuild_every_card():
     """Rebuilding the list throws away the scroll position: picking a colour on
     the tenth image used to jump the page back to the top."""
