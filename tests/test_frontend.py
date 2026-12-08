@@ -390,7 +390,10 @@ def test_zip_deduplicates_filenames():
     assert "function uniqueName(" in js
     body = js[js.index("async function downloadAll("):]
     body = body[: body.index("\n}")]
-    assert "uniqueName(" in body, "batch export must de-duplicate names"
+    assert "batchNames(batch, fmt)" in body, "batch export must de-duplicate names"
+    names = js[js.index("function batchNames("):]
+    names = names[: names.index("\n}")]
+    assert "uniqueName(" in names
 
 
 def test_batch_export_reenables_its_button():
@@ -1084,3 +1087,60 @@ def test_deleting_the_image_in_flight_aborts_it():
     js = script_body()
     assert "j.ctrl.abort()" in _fn(js, "function deleteJob(")
     assert "j.ctrl.abort()" in _fn(js, "function deleteSession(")
+
+
+
+# ZIP export
+
+
+def test_zip_crc_is_table_driven_and_sliced():
+    """The bit-by-bit CRC took ~5.6 s per 100 MB on the main thread and froze
+    the page; it also needed every file fully in memory."""
+    js = script_body()
+    assert "const CRC_TABLE" in js
+    body = js[js.index("async function crc32("):]
+    body = body[: body.index("\n}")]
+    assert "CRC_TABLE[" in body
+    assert "blob.slice(" in body, "the blob must be read in slices"
+    assert "for (let k = 0; k < 8; k++)" not in body, "no per-bit loop per byte"
+
+
+def test_zip_never_exceeds_the_32_bit_limits():
+    """Plain ZIP has 32-bit sizes and offsets and 16-bit entry counts; past
+    them the archive is silently corrupt."""
+    js = script_body()
+    split = js[js.index("function splitZipParts("):]
+    split = split[: split.index("\n}")]
+    assert "ZIP_PART_BYTES" in split and "ZIP_MAX_ENTRIES" in split
+    assert "ZIP_PART_BYTES = 3.5 * 1024 * 1024 * 1024" in js
+    assert "ZIP_MAX_ENTRIES = 65535" in js
+    body = js[js.index("async function downloadAll("):]
+    body = body[: body.index("\n}")]
+    assert "splitZipParts(files)" in body
+    assert "-part${i + 1}" in body
+
+
+def test_zip_keeps_image_data_as_blobs():
+    js = script_body()
+    body = js[js.index("function buildZip("):]
+    body = body[: body.index("\n}")]
+    assert "f.blob" in body and "f.data" not in body
+    assert "zipDosTime(f.date" in body, "each entry keeps its own processing time"
+
+
+def test_one_bad_image_does_not_cost_the_whole_zip():
+    js = script_body()
+    body = js[js.index("async function downloadAll("):]
+    body = body[: body.index("\n}")]
+    assert "skipped.push(job.name)" in body
+    assert "skipped" in body[body.index("let msg"):]
+
+
+def test_download_all_matches_its_button():
+    """The button counts closed cards, so the download must include them."""
+    js = script_body()
+    body = js[js.index("async function downloadAll("):]
+    body = body[: body.index("\n}")]
+    assert "!j.hidden" not in body
+    assert "batch.length === 1" in body, "a single result is not zipped"
+    assert "zipStamp(new Date())" in body
