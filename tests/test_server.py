@@ -130,6 +130,9 @@ def test_remove_edge_refinement_flags_reach_rembg(client, monkeypatch):
 
     monkeypatch.setattr(server, "ensure_session", fake_ensure_session)
     monkeypatch.setattr(server, "remove", fake_remove)
+    # ViTMatte's estimate is ~2.6 GB: without this the test depended on the
+    # free RAM of the machine running it, and failed with 507 on a busy one.
+    monkeypatch.setattr(server, "available_memory_mb", lambda: 32_000.0)
 
     r = client.post(
         "/remove",

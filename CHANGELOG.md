@@ -7,6 +7,123 @@ This project is a fork of
 The upstream history up to v1.15.2 is not repeated here; this changelog starts
 at the point the fork diverged.
 
+## [Unreleased]
+
+### Added
+
+- **A Settings page.** Every processing and export option used to sit in one
+  long "Advanced options" panel inside the editor, mixing settings that change
+  how new images are cut out with settings that only change how results are
+  saved. They now live in their own tab, split into Presets, Processing, Export
+  and Appearance, each with a "Reset to defaults" button. The editor keeps a
+  one-line summary of what is switched on, with an Edit button, so a setting
+  changed there and forgotten cannot silently change results.
+- **Presets.** Standard, Product catalogue, Hair & portraits and Thin parts each
+  set the processing options, the export options, the download format and the
+  result background in one go. A preset is a complete state: anything it does
+  not name goes back to its default, so switching presets never inherits
+  leftovers. The editor's preset dropdown shows the matching preset, or
+  "Custom" once something has been changed by hand.
+- **Export quality.** JPG and WEBP were always encoded at a fixed 0.92. The
+  quality is now a setting (50-100, default 92), and **lossless WEBP** keeps
+  every pixel exactly, soft transparent edges included, usually at a smaller
+  size than the same PNG.
+- **Retry, Remove and Cancel.** A failed image used to have no way back other
+  than deleting and re-uploading it. Failed cards now offer Retry, with a model
+  selector, and Remove; the toolbar adds "Retry failed (N)". Queued and running
+  images can be cancelled, which also tells the server to skip work it has not
+  started.
+- **Errors that say what to do.** Failures are told apart by cause - not enough
+  memory, an unreadable file, the server unreachable, a model that would not
+  load, a time limit - and each card says what to try next. An unreadable file
+  gets no Retry button, since retrying cannot help. When the server stops
+  answering, the queue pauses instead of failing every remaining image in turn.
+- **Time limits.** A request is aborted after 10 minutes, and waiting for a
+  model gives up after 3 minutes without any progress, instead of either one
+  hanging the queue forever.
+- **The desktop window remembers its size and position**, and whether it was
+  maximized. A position on a monitor that has since been unplugged is dropped.
+- **`kirinuki stop --force`**, for a server that is hung and cannot confirm its
+  own pid.
+
+### Changed
+
+- **Edge refinement is one choice.** ViTMatte and classic alpha matting do the
+  same job and could not both be on; they are now a single None / ViTMatte /
+  Classic alpha matting choice instead of two checkboxes that disabled each
+  other. Each option's parameters appear only while it is selected.
+- **Settings survive a reload.** Trim, padding, the server-side background, the
+  download format and the result background used to reset on every launch, and
+  are now stored with the other settings.
+- **Failed and queued images survive a reload.** Only finished images were
+  saved, so a reload silently dropped failed and queued ones together with
+  their originals. They now come back as retryable errors; an image that was
+  still being processed comes back marked as interrupted.
+- **Reprocess keeps the previous result until the new one is ready.** A failed
+  or cancelled reprocess puts it back instead of leaving an empty card.
+- **ZIP export.** Entries use the same names as a single download; the model
+  is added to the name only when one image was processed with several models.
+  Each entry keeps the time its image was processed, the archive name carries
+  the time as well as the date, and a batch with a single result downloads that
+  file directly.
+- **The desktop app saves downloads straight to the Downloads folder** instead
+  of opening a save dialog per file, adding " (1)" when the name is taken.
+- **Electron 45.** The desktop runtime moves from 43 to 45, and an existing
+  install is upgraded on the next `kirinuki desktop`. Electron 44 and later need
+  **macOS 13 or later** and **64-bit Windows**; on an older machine, use
+  `kirinuki web`.
+- **The npm version check runs at most once a day.** Offline, it added up to
+  7 s to every launch.
+- **The Linux menu entry survives a Node upgrade.** It runs a small script that
+  finds Node again when the recorded path is gone, as happens when nvm installs
+  a new version.
+
+### Fixed
+
+- **The low-memory warning stayed after memory was freed.** It only
+  re-checked on load, on a model or refinement change, or on the Models page.
+  It now re-checks when the window regains focus and every 30 seconds while it
+  is showing, so closing other apps clears it without a reload.
+- **The sidebar fell out of step with the results.** It only redrew when an
+  image finished, so it said "Queued" while the card already said "Processing".
+  A card and its sidebar row now change together, and only that row is redrawn.
+- **ZIP export froze the page on large batches.** The checksum ran bit by bit
+  on the main thread, about 5.6 s per 100 MB; it is now table-driven and read
+  in slices, about 0.6 s per 100 MB, with the page responsive throughout.
+- **Very large batches produced a corrupt ZIP without a warning.** Plain ZIP
+  cannot describe more than 4 GB or 65,535 entries; such a batch is now split
+  into several archives.
+- **One image that failed to export cost the whole ZIP.** It is now skipped and
+  named in the summary.
+- **"Download all" was enabled for closed cards and then had nothing to
+  download.** Closing a card only hides it, so the download now includes it.
+- **Desktop app: a server that failed to start meant ~2.7 minutes of splash
+  screen** and a message with no cause. The failure is now reported at once,
+  with the server's last output, Try again, Open log and Quit. A crash while
+  the app is open is reported the same way. The server's output is kept in
+  `~/.kirinuki/desktop-server.log`.
+- **Desktop app on macOS: reopening the window from the Dock hung**, waiting on
+  a server that had been stopped with the last window and never restarted.
+- **Desktop app: opening it twice let the first window stop the second one's
+  server.** A second launch now focuses the existing window.
+- **Desktop app: a crashed or killed window left the server running** with its
+  models in memory. The server now exits on its own when the app is gone.
+- **`kirinuki stop` could kill an unrelated program.** After a reboot the pid in
+  its file can belong to anything, and stop signalled it on the strength of the
+  pid alone. The server now reports its pid in `/health`, and stop only acts
+  when it matches.
+- **The app failed to start after an update that added a dependency.** Setup
+  checked a fixed list of imports; it now follows `requirements.txt` and
+  reinstalls when it changes, which also removes several seconds of import
+  checks from every launch.
+- **`kirinuki web` opened the browser before the server was ready**, on a fixed
+  2.5 s delay; it now waits for the server to answer.
+- **`kirinuki start` called a server that had already died "still warming up"**
+  after waiting 120 s. It now notices at once and prints the end of the log.
+- **`kirinuki init` printed "Ready" when the model download had failed.**
+- **An invalid `PORT` crashed the CLI** with an internal Node error instead of a
+  message.
+
 ## [1.1.0] - 2026-09-03
 
 ### Added

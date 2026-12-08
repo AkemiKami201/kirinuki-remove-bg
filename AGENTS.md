@@ -19,13 +19,14 @@ kirinuki/
 ├── static/index.html      # Frontend markup
 ├── static/css/app.css     # Frontend styles
 ├── static/js/app.js       # Frontend behaviour
+├── bin/cli.js             # `kirinuki` launcher (web/start/stop/desktop/update...)
+├── electron/main.js       # Desktop app main process
 ├── run.sh                 # Start the server (creates/repairs the .venv)
 ├── run_tests.sh           # Run the test suite
 ├── requirements.txt       # Runtime dependencies
 ├── requirements-dev.txt   # Test dependencies (pytest, httpx)
 ├── conftest.py            # Puts repo root on sys.path for tests
-├── tests/                 # pytest suite
-└── .github/workflows/     # CI: runs pytest on push / PR
+└── tests/                 # pytest suite (server, frontend, cli, electron, no-emojis)
 ```
 
 ## Run it
@@ -48,9 +49,9 @@ Useful env vars: `HOST`, `PORT`, `REMBG_MODEL`, `MAX_UPLOAD_MB`, `REMBG_PROVIDER
 .venv/bin/python -m pytest -q
 ```
 
-The suite (`tests/`) is fast (~1s) and needs **no network**: model loading and
-inference are monkeypatched. CI (`.github/workflows/tests.yml`) runs the same
-`pytest -q` on every push and pull request, so:
+The suite (`tests/`) is fast (a few seconds) and needs **no network**: model
+loading and inference are monkeypatched. There is **no CI** in this fork, so
+nothing runs the suite for you:
 
 - **Do not commit with failing tests.** Run them first.
 - When you change behavior, update or add tests in `tests/`.
@@ -96,11 +97,31 @@ inference are monkeypatched. CI (`.github/workflows/tests.yml`) runs the same
 
 ## Frontend state & persistence (static/js/app.js)
 
-- **Single session** model: the sidebar shows the processed images of the
-  current session (a flat list). They **persist in IndexedDB** (DB
-  `removebg-local`, store `results`, input + output Blobs) so a reload never
-  loses work. "Clear" wipes the session (jobs + IndexedDB). Per-image trash
-  deletes one; per-card close (x) only hides a card from the results view.
+- **Sessions**: the sidebar groups images by session; "New session" starts a
+  fresh one and keeps the old ones. Every image **persists in IndexedDB** (DB
+  `removebg-local`, store `results`) from the moment it is added: queued and
+  failed ones are saved with their input Blob, `state`, `err` and `errKind`,
+  finished ones with the output Blob too. On reload a queued record comes back
+  as an `interrupted` error, ready to retry. Records written before `state`
+  existed load as done. Per-image trash deletes one; per-card close (x) only
+  hides a card, and "Download all" still includes it.
+- **One render path per job.** Every state change goes through
+  `updateJob(job)`, which replaces that job's card and its sidebar row in place
+  (`refreshCard`, `refreshSideItem`). Never call `renderAll()` for a single
+  job's transition: it rebuilds the list and loses the scroll position, and
+  `tests/test_frontend.py` checks for it.
+- **Errors carry a kind** (`jobError(kind, message)`): `memory` (HTTP 507),
+  `input` (400/413/415), `offline` (fetch never got an answer, see `netFetch`),
+  `model`, `server`, `timeout`, `cancelled`, `interrupted`. `ERROR_HINTS` maps
+  each to the advice on the card. `input` gets no Retry. `offline` pauses the
+  queue (`queuePaused`) instead of failing every remaining job. An `AbortError`
+  from our own cancel or timeout must never be reported as `offline`.
+- **Cancel and time limits.** `runJob` wraps each request in an
+  `AbortController` (`job.ctrl`): Cancel, deleting the job, and
+  `PROCESS_TIMEOUT_MS` (10 min) all abort through it. `waitForModel` gives up
+  after `MODEL_STALL_MS` (3 min) with no change in state or progress.
+- **Reprocess keeps `job.prev`** until the new result arrives; a failure or
+  cancel restores it (`restorePrevious`), success releases it (`dropPrevious`).
 - The root (`/`) is served with `Cache-Control: no-cache` so a reload always
   gets the latest UI (avoids stale cached versions).
 - **Result background**: a global default picker plus an independent per-card
@@ -108,11 +129,30 @@ inference are monkeypatched. CI (`.github/workflows/tests.yml`) runs the same
   default for non-overridden cards (`effectiveBg = job.bg ?? resultBg`).
 - **Each result card** shows the model it used and a human-readable
   "processed X ago" time, plus a Model selector + Reprocess button (Reprocess
-  confirms, then re-runs that image with the chosen model, replacing the old
-  result).
+  confirms, then re-runs that image with the chosen model). Failed cards get
+  Retry (with a model selector) and Remove; queued and running cards get Cancel.
+- **Settings view** (`#view-settings`): Presets, Processing, Export,
+  Appearance. Processing and export options live there, not in the editor; the
+  editor only shows `updateActiveSummary()`'s one-line summary and the preset
+  dropdown. Settings persist in `localStorage` under `rmbg-refinements`
+  (`REFINE_CHECKS`, `REFINE_NUMS`, plus `format` and `bg`). Defaults come from
+  the markup (`defaultChecked` / `defaultValue`), which "Reset to defaults" and
+  the presets both rely on: change a default in `index.html`, nowhere else.
+- **Edge refinement is a radio group** (`name="edge-mode"`). The radios keep the
+  ids `vm-enabled` and `am-enabled`, so `$("vm-enabled").checked` still means
+  "ViTMatte is on" everywhere.
+- **Presets are complete states** (`PRESETS`, `presetState`). Applying one resets
+  every setting it does not name, so switching presets never inherits
+  leftovers; `matchingPreset()` decides what the dropdown shows.
 - **Downloads** are produced client-side via canvas in PNG / WEBP / JPG, baking
   in the chosen background (JPG always gets a solid background since it has no
-  alpha). "Download all" exports every done result.
+  alpha). `exportQuality()` reads the quality setting; lossless WEBP passes
+  exactly `1`, which is what makes Chromium switch to its lossless encoder.
+- **ZIP export** (`buildZip`, plain stored entries, no compression): the CRC is
+  table-driven and read from the Blob in slices so the page stays responsive,
+  entries stay Blobs rather than copies, and `splitZipParts` keeps every archive
+  under 3.5 GB and 65,535 entries, because plain ZIP has 32-bit sizes and
+  offsets. One failing image is skipped, never the whole batch.
 - The **model selector** is a custom shadcn-style dropdown (not a native
   `<select>`) showing each model's title, size, a muted tagline, and a
   downloaded indicator dot.
@@ -130,15 +170,16 @@ inference are monkeypatched. CI (`.github/workflows/tests.yml`) runs the same
 | Method | Path | Purpose |
 |---|---|---|
 | GET  | `/` | Web UI |
-| POST | `/remove` | Remove background → transparent PNG (`multipart/form-data`). Edge refinement: `vitmatte`, `decontaminate`, `post_process_mask` |
+| POST | `/remove` | Remove background → transparent PNG (`multipart/form-data`). Refinement: `vitmatte`, `alpha_matting`, `decontaminate`, `post_process_mask`, `harden_alpha` (+ `feather`); also `bgcolor`, `only_mask`, `transient`. 400 bad input, 413 too large, 507 not enough memory, 499 when the client went away |
 | GET  | `/models` | Models, sizes, and rich `info` for the Models page |
 | GET  | `/model_status?model=NAME` | `idle` / `loading` / `ready` / `error` |
 | POST | `/warmup` | Start loading a model in the background (non-blocking) |
-| GET  | `/health` | Status |
+| POST | `/unload_model`, `/delete_model`, `/set_default_model` | Free RAM, delete from disk, pin the active model |
+| GET  | `/health` | Status, version, loaded models, and the server's `pid` / `ppid` |
 
 ## Edge refinement
 
-`/remove` exposes four opt-in refinements, all off by default because each costs
+`/remove` exposes five opt-in refinements, all off by default because each costs
 time:
 
 - `vitmatte` — learned edge refinement (rembg 2.0.80+). Downloads a ~114 MB
@@ -149,6 +190,14 @@ time:
   default of 10 erodes fine detail before refining.
 - `decontaminate` — unmixes background colour from the soft edge band (halo).
 - `post_process_mask` — removes speckle from the mask.
+- `harden_alpha` — remaps the part-transparent band (`harden_alpha_low` to
+  `harden_alpha_high`) to solid, for thin opaque parts that every model returns
+  faint; `feather` then blurs the hardened edge back to a smooth outline. It
+  flattens real translucency, so it stays off by default.
+
+`/remove` checks `request.is_disconnected()` before inference and again before
+post-processing: a cancelled request skips the rest and answers 499 instead of
+holding the inference lock for a result nobody reads.
 
 BiRefNet sessions and ViTMatte both run at a fixed 1024x1024 internally, so
 detail on much larger source images is lost to that downscale no matter what is
@@ -160,7 +209,7 @@ catalogue, which would also mean owning download, caching and progress by hand.
 - **Language: English** for UI text, code, comments, and docs.
 - **NO EMOJIS** in the UI or backend. The user dislikes them. Use inline **SVG
   icons** instead (see `ICON_CLOSE`, `ICON_TRASH`, `ICON_WARN` in
-  `static/index.html`, and the coffee SVG in the footer). This is enforced by
+  `static/js/app.js`). This is enforced by
   `tests/test_no_emojis.py`, which scans the three frontend files, `server.py`,
   and `run.sh`. Examples of what NOT to put in those files: 🗑 ✕ ⚠ ☕ ✅ 🚀 — and any
   other emoji. Markdown docs (this file, `README.md`) may mention emojis.
@@ -245,8 +294,38 @@ catalogue, which would also mean owning download, caching and progress by hand.
   alpha channel back up and takes the colour channels from the untouched
   original. Verified bit-for-bit in `test_compose_keeps_the_original_pixels`.
 - **Layout contract:** the header and footer are fixed; only the results pane
-  (and the sidebar / Models page) scroll. The controls, drop zone, and options
-  stay fixed. Keep `.card { flex: 0 0 auto }` so result cards don't collapse.
+  (and the sidebar / Models / Settings pages) scroll. The controls, drop zone
+  and settings summary stay fixed. Keep `.card { flex: 0 0 auto }` so result
+  cards don't collapse.
+
+## Desktop app and launcher (electron/main.js, bin/cli.js)
+
+- **Electron is pinned to a tested major** (`ELECTRON_MAJOR` in `bin/cli.js`),
+  never `latest`; `ensureElectron` upgrades an older install. Move it
+  deliberately, after reading the breaking changes. Electron 44+ needs
+  macOS 13+ and 64-bit Windows.
+- **Single instance.** `requestSingleInstanceLock`; a second launch focuses the
+  existing window. Two instances shared one server and the first one's close
+  stopped it under the second.
+- **Every window load ensures a server** (`loadApp`). On macOS the app outlives
+  its windows, and the server is stopped with the last one.
+- **The server is watched.** Its output goes to `~/.kirinuki/desktop-server.log`
+  and a tail is kept for the error dialog; an exit while starting is reported
+  at once, a crash later shows the same dialog. A deliberate stop sets
+  `child.expectedExit` so it is never reported.
+- **The server exits with the app.** Electron passes `RBL_PARENT_PID`, and
+  `_parent_watch_loop` in `server.py` shuts the server down when that process
+  is gone. On Windows without psutil the watch stays off: `os.kill(pid, 0)`
+  there terminates the process instead of probing it.
+- **Downloads skip the save dialog** (`will-download` → Downloads folder).
+- **`kirinuki stop` only kills a pid that `/health` confirms** (`pid`, or `ppid`
+  for the Windows venv launcher). A pid file can outlive a reboot and point at
+  another program. `--force` skips the check.
+- **Setup follows `requirements.txt`** through a SHA-256 stamp in
+  `~/.kirinuki/requirements.sha256`; an unchanged stamp skips every Python
+  check, a changed one reinstalls.
+- **The Linux menu entry runs `~/.kirinuki/kirinuki-desktop.sh`**, which finds
+  Node again after an nvm upgrade instead of pointing at a path that is gone.
 
 ## How to add a model
 

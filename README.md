@@ -44,7 +44,14 @@ objects with holes — plus **BRIA RMBG-2.0**, for when you want maximum quality
   grouped into sessions in the sidebar; they survive reloads until you delete
   them. "New session" starts a fresh batch without losing the old ones
 - **Download as PNG, WEBP or JPG**, with the background you choose (transparent
-  or a solid color) — per image or all at once
+  or a solid color) — per image or all at once. JPG/WEBP quality is adjustable,
+  and WEBP can be lossless
+- **Settings page** with **presets** — Product catalogue, Hair & portraits, Thin
+  parts — that set processing, export, format and background in one click; the
+  editor shows a one-line summary of what is switched on
+- **Retry, cancel and remove** — a failed image says why it failed and what to
+  try, and can be retried with another model; queued and running images can be
+  cancelled. Failed and unfinished images survive a reload
 - **Per-result background** to check contrast, independent of the global default
 - **First-run setup screen** with a real download progress bar
 - **Models page** in the top menu: what each model is best for, which ones are
@@ -54,7 +61,8 @@ objects with holes — plus **BRIA RMBG-2.0**, for when you want maximum quality
 - Switch between 12 models depending on the case (general, parts with holes,
   portrait, lite, etc.), including BiRefNet DIS and BRIA RMBG-2.0
 - Edge refinement for fine edges (hair, plants, thin structures): ViTMatte,
-  halo removal and classic alpha matting
+  halo removal, classic alpha matting, and solid edges for thin opaque parts
+  such as springs and wire
 - **Full-size viewer** — open any result to inspect it properly: a
   **before/after slider**, side-by-side, or the cut-out on its own, with zoom
   to 1:1 and a switchable backdrop for spotting halos
@@ -62,9 +70,11 @@ objects with holes — plus **BRIA RMBG-2.0**, for when you want maximum quality
   keep every result, instead of replacing the previous one
 - **Trim to content on export** — crops each download to the subject's bounding
   box, with optional padding
-- **Download the whole batch as a ZIP**, named per model so a comparison's
-  results stay distinguishable
-- **Light, dark and system themes** — switch in the header; the choice is remembered
+- **Download the whole batch as a ZIP** — large batches are split so no
+  archive passes the 4 GB ZIP limit, and the results of a comparison are named
+  per model so they stay distinguishable
+- **Light, dark and system themes** — switch in the header or in Settings; the
+  choice is remembered
 - 100% local processing — your images never leave your machine
 - No limits on count or resolution (beyond the file-size cap)
 
@@ -214,6 +224,7 @@ needs running again.
 .venv/bin/python server.py batch ~/photos --only-mask          # alpha channels
 .venv/bin/python server.py batch ~/photos --overwrite          # redo everything
 .venv/bin/python server.py batch ~/photos --vitmatte --decontaminate  # cleaner edges
+.venv/bin/python server.py batch ~/photos --harden-alpha --feather 1.5  # solid thin parts
 ```
 
 A file that cannot be read is reported and the run continues.
@@ -231,6 +242,9 @@ node bin/cli.js help                    # show all commands
 ```
 
 Background server state (the pidfile and logs) lives in `~/.kirinuki/`.
+`stop` only signals the process when the server on the port confirms the pid
+is its own, since after a reboot the pid in the file can belong to another
+program; `stop --force` skips that check for a server that is hung.
 Running from a clone, update with `git pull` rather than `kirinuki update`,
 which replaces the globally installed npm package instead.
 
@@ -245,6 +259,18 @@ local server behind the scenes and shows it as a regular app, no browser tab nee
 The first run downloads the Electron runtime once into `~/.kirinuki/`
 (it is not bundled, to keep the base install small). Everything else — models,
 sessions, privacy — works exactly like the web version.
+
+A few things differ from the browser:
+
+- Downloads go straight to your **Downloads** folder, with " (1)" added when
+  the name is taken, instead of asking where to save each file.
+- The window remembers its size and position.
+- Opening it a second time brings the existing window forward.
+- If the server fails to start or stops, a dialog shows its last output with
+  **Try again**, **Open log** and **Quit**. The full log is
+  `~/.kirinuki/desktop-server.log`.
+- Closing the app stops the server, and the server also exits on its own if the
+  app crashes or is killed.
 
 The desktop app uses Electron 45, which needs macOS 13 (Ventura) or later on a
 Mac and 64-bit Windows. On an older Mac, use the web interface (`kirinuki web`).
@@ -262,7 +288,9 @@ What this does per platform:
   icon and bundle id). Open it from Launchpad/Applications. Built locally, so
   there is no Gatekeeper warning.
 - **Linux** — adds a `.desktop` launcher to `~/.local/share/applications`, so
-  "Kirinuki" shows up in your application menu.
+  "Kirinuki" shows up in your application menu. It runs
+  `~/.kirinuki/kirinuki-desktop.sh`, which finds Node again if the recorded
+  path disappears, as happens when nvm installs a new version.
 - **Windows** — creates a Start Menu shortcut (with the app icon). Needs
   Python 3.11+ on PATH; tick "Add python.exe to PATH" in the Python installer,
   or install it from the python.org download rather than the Microsoft Store,
@@ -313,9 +341,44 @@ npm uninstall -g kirinuki
 
 ## Usage
 
-1. Drag one or more images onto the box (or click to choose, or paste with Cmd+V)
-2. They are added to the queue and processed one by one
-3. Download each result, or use **Download all**
+1. Pick a preset, or leave it on **Standard** (the line under the drop zone
+   shows what is switched on; **Edit** opens Settings)
+2. Drag one or more images onto the box (or click to choose, or paste with Cmd+V)
+3. They are added to the queue and processed one by one
+4. Download each result, or use **Download all**
+
+### Presets
+
+**Settings > Presets**, or the **Preset** dropdown in the editor, sets
+processing, export, format and background in one go:
+
+| Preset | What it sets |
+|---|---|
+| **Standard** | The defaults: transparent PNG, no extra refinement |
+| **Product catalogue** | White background applied on the server (keeps the camera data), trimmed with a 20 px margin, halo removal, speckle clean-up, JPG |
+| **Hair & portraits** | ViTMatte edges and halo removal, transparent PNG |
+| **Thin parts** | Solid edges for thin opaque parts and halo removal, transparent PNG |
+
+A preset sets every option, not only the ones it names, so switching presets
+never inherits leftovers. Change anything afterwards and the dropdown shows
+**Custom**. Settings are remembered between sessions.
+
+### When an image fails
+
+The card says why it failed and what to try:
+
+| Cause | What to do |
+|---|---|
+| Not enough free memory | Set Edge refinement to None, close other apps or pick a lighter model, then **Retry** |
+| The image could not be read | Check the file; retrying will not help, so there is no Retry button |
+| The server is unreachable | The queue pauses instead of failing every image; start the server again and **Retry** |
+| The model would not load | Check the **Models** page, then **Retry** |
+| Over the time limit (10 minutes) | Lighter settings, a lighter model or a smaller image |
+
+**Retry** can use a different model. **Retry failed (N)** in the toolbar
+retries every failed image in the session, and **Cancel** stops a queued or
+running image. Failed and unfinished images are kept across a reload and come
+back ready to retry. A failed **Reprocess** keeps the previous result.
 
 ### Which model to choose
 
@@ -365,10 +428,17 @@ already have is replaced, so you can put the candidates side by side.
 
 ### Exporting
 
-**Download all** saves everything in the current session. With **ZIP** ticked
-(the default) it packs them into one archive instead of triggering a save
-dialog per image; filenames include the model, so the results of a comparison
-do not collide.
+**Download all** saves every result in the current session, closed cards
+included. With **ZIP** ticked (the default) it packs them into one archive
+instead of triggering a download per image. Files keep the same names as a
+single download (`photo_nobg.png`); only when one image was processed with
+several models (Compare) does the model replace `_nobg`, so the results do not
+collide. A session with a single result downloads that file directly.
+
+An image that fails to export is skipped and named in the summary rather than
+costing the whole archive. A batch over 3.5 GB or 65,535 files is split into
+`nobg-<date>_<time>-part1.zip`, `-part2.zip`, ... because plain ZIP cannot
+describe more than 4 GB.
 
 The format dropdown next to **Download all** applies to every download, single
 or batch:
@@ -377,16 +447,21 @@ or batch:
 |---|---|---|---|
 | **PNG** | `.png` | kept | Lossless. The only format that keeps the colour profile and DPI. |
 | **JPG** | `.jpg` | flattened to white | Smallest for photos, but no transparency — a cut-out gets a white background. Keeps EXIF. |
-| **WEBP** | `.webp` | kept | Transparency at a smaller size than PNG; lossy at quality 0.92. |
+| **WEBP** | `.webp` | kept | Transparency at a smaller size than PNG. Lossy at the quality setting, or lossless. |
 
 JPG has no alpha channel, so a transparent cut-out is composited onto white
 before encoding — otherwise the empty area would come out black. Choose a solid
 background colour instead if you want something other than white.
 
-**Trim to content**, under Advanced options, crops each exported image to the
-subject's bounding box — the usual expectation for a product catalogue. Add
-padding to keep a margin. It applies to downloads only; what you see on screen
-is untouched.
+**Settings > Export** holds the rest:
+
+- **JPG / WEBP quality**, 50-100 (default 92). 92 is visually clean at a
+  sensible size.
+- **Lossless WEBP** keeps every pixel exactly, soft transparent edges included,
+  and is usually smaller than the same PNG.
+- **Trim to content** crops each exported image to the subject's bounding box —
+  the usual expectation for a product catalogue. Add padding to keep a margin.
+  It applies to downloads only; what you see on screen is untouched.
 
 ### Memory: which model your machine can actually run
 
@@ -462,7 +537,9 @@ server stops.
 If a run still would not fit, the server estimates the peak before starting and
 returns a clear error rather than letting the system swap itself to a standstill
 or be OOM-killed (which, if you launched the server from your editor's terminal,
-takes the editor with it). The UI warns while you are choosing.
+takes the editor with it). The UI warns while you are choosing. The warning
+re-checks free memory when you come back to the window and every 30 seconds
+while it is showing, so closing other apps clears it without a reload.
 
 Two settings control this:
 
@@ -507,8 +584,8 @@ What survives depends on how you download:
 | **JPG** | yes | no | no |
 | PNG/WEBP with trim, or a browser-side background | no | no | no |
 
-**Apply the background on the server** (Advanced options) is what makes the
-second row possible. Normally the backdrop is painted in the browser, which
+**Apply the background during processing** (Settings > Processing) is what
+makes the second row possible. Normally the backdrop is painted in the browser, which
 rebuilds the image and loses everything; ticking this bakes it in during
 processing instead. For a white catalogue background it is the option to use —
 the result arrives already flattened and keeps the camera data.
@@ -516,8 +593,8 @@ the result arrives already flattened and keeps the camera data.
 The reason is that trimming, a solid backdrop, and any non-PNG format make the
 browser rebuild the pixels in a canvas, and canvas writes no metadata. JPEG is
 the exception: its EXIF lives in a separate marker segment, so it is spliced
-back in after encoding. The Advanced options panel tells you which case you are
-in as you change the settings.
+back in after encoding. Settings > Export tells you which case you are in as
+you change the settings.
 
 ```bash
 RBL_PRESERVE_METADATA=0 ./run.sh   # strip it instead
@@ -537,18 +614,21 @@ to redo the cut-out by hand when a single awkward part needs a touch-up.
 ### Cleaner edges
 
 If a cut-out looks sharp but "cut", the fix is usually edge refinement rather
-than another model. Under **Advanced options**:
+than another model. Under **Settings > Processing**:
 
 | Option | What it does |
 |---|---|
-| **ViTMatte** | Turns the hard mask into a real alpha channel with a network. The best option for fine detail; downloads ~114 MB once. |
+| **Edge refinement: ViTMatte** | Turns the hard mask into a real alpha channel with a network. The best option for fine detail; downloads ~114 MB once. |
+| **Edge refinement: Classic alpha matting** | The older solver. For thin structures lower **Erode** to 2-5; the default of 10 eats fine detail. |
 | **Remove background colour from the edge** | Unmixes the background colour left in the soft edge band — removes the halo. |
 | **Clean up mask speckle** | Removes stray specks from the mask. |
-| **Classic alpha matting** | The older solver. For thin structures lower **Erode** to 2-5; the default of 10 eats fine detail. |
+| **Solid edges for thin parts** | Pushes the part-transparent pixels of springs, wire or threads back to solid. **Soften** smooths the hardened outline again. Leave it off for glass or anything translucent. |
 
-ViTMatte and classic alpha matting do the same job, so only one can be on at a
-time. Note that BiRefNet and ViTMatte both run at 1024x1024 internally: on very
-large photos, fine detail is lost to that downscale regardless of the options.
+ViTMatte and classic alpha matting do the same job, so Edge refinement is a
+single choice: None, ViTMatte or Classic alpha matting. Each option's numeric
+settings appear only while it is selected. Note that BiRefNet and ViTMatte both
+run at 1024x1024 internally: on very large photos, fine detail is lost to that
+downscale regardless of the options.
 
 > **Why ISNet by default and not BiRefNet?** BiRefNet is the highest-quality
 > model, but it is large (~930 MB) and slow on CPU. ISNet is the better default
@@ -558,7 +638,7 @@ large photos, fine detail is lost to that downscale regardless of the options.
 
 ### Alpha matting (optional)
 
-In the "Advanced options" section you can enable **alpha matting**. It's slower but gives better edges in difficult cases (loose hair, transparency, mesh).
+In **Settings > Processing**, choose **Classic alpha matting** under Edge refinement. It's slower but gives better edges in difficult cases (loose hair, transparency, mesh).
 
 - **FG threshold**: pixels clearly belonging to the object (default 240, raise it if it eats parts of the object)
 - **BG threshold**: pixels clearly belonging to the background (default 10, lower it if it leaves background leftovers)
@@ -592,7 +672,12 @@ For the `kirinuki` command:
 RBL_AUTO_UPDATE=1 kirinuki web   # install a newer version on launch (off by
                                  # default; it otherwise only tells you one exists)
 RBL_NO_UPDATE=1 kirinuki web     # do not even check npm
+RBL_HOME=~/other kirinuki web    # keep the environment and state elsewhere
+                                 # (default ~/.kirinuki)
 ```
+
+The npm check runs at most once a day and caches its answer in
+`~/.kirinuki/update-check.json`; `kirinuki update` always checks.
 
 ## Programmatic use (no UI)
 
@@ -633,14 +718,14 @@ done
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/` | Web UI |
-| `POST` | `/remove` | Remove background, returns a PNG. Optional: `vitmatte`, `decontaminate`, `post_process_mask`, `bgcolor`, `only_mask` |
+| `POST` | `/remove` | Remove background, returns a PNG. Optional: `vitmatte`, `alpha_matting` (+ thresholds, erode size), `decontaminate`, `post_process_mask`, `harden_alpha` (+ `harden_alpha_low`, `harden_alpha_high`, `feather`), `bgcolor`, `only_mask`. Errors: 400 bad input, 413 too large, 507 not enough memory |
 | `GET` | `/models` | List of available models (with approx sizes) |
 | `GET` | `/model_status` | Load state of a model (idle / loading / ready / error) |
 | `POST` | `/warmup` | Start loading a model in the background (non-blocking) |
 | `POST` | `/unload_model` | Drop a model from RAM, keeping its file on disk |
 | `POST` | `/delete_model` | Delete a model's file from disk |
 | `POST` | `/set_default_model` | Pin the active model and evict the others |
-| `GET` | `/health` | Server status |
+| `GET` | `/health` | Server status, version, loaded models and the server's `pid` |
 
 ## Expected performance
 
@@ -675,7 +760,16 @@ into memory. The first-run screen shows this happening.
 
 **Bad quality on some image**: try another model from the selector. For maximum quality, use a BiRefNet model; for people with difficult hair, BiRefNet portrait + alpha matting is usually best.
 
-**Port 7860 in use**: change it with `PORT=8000 ./run.sh`
+**Port 7860 in use**: change it with `PORT=8000 ./run.sh` (or
+`PORT=8000 kirinuki desktop`). The desktop app tells you when another program
+holds the port.
+
+**The desktop app says the server stopped**: click **Open log**, or read
+`~/.kirinuki/desktop-server.log`. A missing dependency usually shows up there.
+
+**`kirinuki stop` refuses to stop the server**: it could not confirm the pid is
+the Kirinuki server, usually because the server is hung. If you are sure, run
+`kirinuki stop --force`.
 
 **I moved the project folder and it stopped working**: a Python virtualenv stores
 absolute paths, so a copied/moved `.venv` is broken. `run.sh` detects this and
