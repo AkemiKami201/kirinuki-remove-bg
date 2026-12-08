@@ -46,7 +46,9 @@ const URL = `http://${HOST}:${PORT}`;
 const APP_NAME = "Kirinuki";   // matches the UI and electron/main.js
 // Tested major of Electron. "latest" let a new major with breaking changes
 // reach users without any change on our side; move this deliberately.
-const ELECTRON_VERSION = "^43";
+// Electron 44+ needs macOS 13 or later and has no 32-bit Windows build.
+const ELECTRON_MAJOR = 45;
+const ELECTRON_VERSION = `^${ELECTRON_MAJOR}`;
 
 if (!/^\d+$/.test(PORT) || Number(PORT) < 1 || Number(PORT) > 65535) {
   process.stderr.write(`PORT must be a number from 1 to 65535 (got "${PORT}").\n`);
@@ -394,12 +396,26 @@ function fetchElectronBinary(desktopDir) {
   return r.status === 0;
 }
 
+function installedElectronMajor(desktopDir) {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(desktopDir, "node_modules", "electron", "package.json"), "utf8")).version;
+    return parseInt(String(v).split(".")[0], 10) || null;
+  } catch { return null; }
+}
+
 function ensureElectron() {
   const desktopDir = path.join(HOME, "desktop");
+  const pkgDir = path.join(desktopDir, "node_modules", "electron");
+  // An install from an older release keeps its Electron forever otherwise:
+  // npm is only run when the package is missing.
+  const have = installedElectronMajor(desktopDir);
+  if (have !== null && have < ELECTRON_MAJOR) {
+    log(`Upgrading the desktop runtime from Electron ${have} to ${ELECTRON_MAJOR}...`);
+    try { fs.rmSync(pkgDir, { recursive: true, force: true }); } catch (e) { err("Could not remove the old Electron: " + e.message); }
+  }
   let electronBin = electronExecutable(desktopDir);
   if (electronBin) return { desktopDir, electronBin };
 
-  const pkgDir = path.join(desktopDir, "node_modules", "electron");
   let npmResult = { status: 0 };
   if (!fs.existsSync(pkgDir)) {
     log("Installing the desktop runtime (Electron) the first time...");
@@ -521,7 +537,7 @@ function installLinux() {
   fs.mkdirSync(appsDir, { recursive: true });
   const icon = path.join(APP_DIR, "static", "logo.png");
   if (!fs.existsSync(icon)) log("Icon file missing (" + icon + "); the launcher will have no icon.");
-  const exec = `"${process.execPath}" "${path.join(APP_DIR, "bin", "cli.js")}" desktop`;
+  const exec = `"${writeLinuxLauncher()}"`;
   const entry = [
     "[Desktop Entry]", "Type=Application", `Name=${APP_NAME}`,
     "Comment=Remove image backgrounds locally", `Exec=${exec}`, `Icon=${icon}`,
@@ -533,6 +549,36 @@ function installLinux() {
   spawnSync("update-desktop-database", [appsDir]);
   log("Installed launcher: " + f);
   log(`Look for '${APP_NAME}' in your application menu.`);
+}
+
+// The menu entry runs this script instead of a fixed node path: with nvm (or
+// any versioned Node install) both node and the global kirinuki package move
+// when Node is upgraded, which left the old launcher pointing at nothing.
+const LINUX_LAUNCHER = path.join(HOME, "kirinuki-desktop.sh");
+function writeLinuxLauncher() {
+  const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  const script = [
+    "#!/bin/sh",
+    "# Written by `kirinuki desktop install`; rewritten on each install.",
+    `NODE=${q(process.execPath)}`,
+    `CLI=${q(path.join(APP_DIR, "bin", "cli.js"))}`,
+    'if [ -x "$NODE" ] && [ -f "$CLI" ]; then exec "$NODE" "$CLI" desktop "$@"; fi',
+    "# The recorded paths are gone, most likely after a Node upgrade.",
+    'for c in $(ls -d "$HOME"/.nvm/versions/node/*/lib/node_modules/kirinuki/bin/cli.js 2>/dev/null | sort -V -r); do',
+    '  root=$(dirname "$(dirname "$(dirname "$(dirname "$(dirname "$c")")")")")',
+    '  if [ -x "$root/bin/node" ]; then exec "$root/bin/node" "$c" desktop "$@"; fi',
+    "done",
+    'if command -v kirinuki >/dev/null 2>&1; then exec kirinuki desktop "$@"; fi',
+    'msg="Kirinuki could not find Node.js or the kirinuki package. Reinstall it, then run: kirinuki desktop install"',
+    'command -v notify-send >/dev/null 2>&1 && notify-send "Kirinuki" "$msg"',
+    'echo "$msg" >&2',
+    "exit 1",
+    "",
+  ].join("\n");
+  fs.mkdirSync(HOME, { recursive: true });
+  fs.writeFileSync(LINUX_LAUNCHER, script);
+  fs.chmodSync(LINUX_LAUNCHER, 0o755);
+  return LINUX_LAUNCHER;
 }
 
 function installWindows() {
@@ -590,6 +636,7 @@ function cmdDesktopUninstall() {
   // Linux
   const dl = path.join(os.homedir(), ".local", "share", "applications", "kirinuki.desktop");
   if (fs.existsSync(dl)) { try { fs.unlinkSync(dl); removed = true; log("Removed " + dl); } catch {} }
+  if (fs.existsSync(LINUX_LAUNCHER)) { try { fs.unlinkSync(LINUX_LAUNCHER); } catch {} }
   // Windows
   const wl = path.join(startMenuDir(), APP_NAME + ".lnk");
   if (fs.existsSync(wl)) { try { fs.unlinkSync(wl); removed = true; log("Removed " + wl); } catch {} }

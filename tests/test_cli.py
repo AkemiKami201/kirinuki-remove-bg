@@ -276,3 +276,16 @@ def test_update_check_is_cached_for_a_day(cli):
 
 def test_an_invalid_port_is_rejected_up_front(cli):
     assert "PORT must be a number from 1 to 65535" in cli
+
+
+def test_linux_launcher_survives_a_node_upgrade(cli):
+    """The menu entry pointed at the node binary of the day it was installed;
+    with nvm, upgrading Node removed it and the launcher did nothing."""
+    body = body_of(cli, "function installLinux(", "\n}\n")
+    assert "writeLinuxLauncher()" in body
+    assert "process.execPath" not in body.split("writeLinuxLauncher()")[0].split("const exec")[-1]
+    script = body_of(cli, "function writeLinuxLauncher(", "\n}\n")
+    assert ".nvm/versions/node/" in script and "sort -V -r" in script
+    assert "command -v kirinuki" in script
+    assert "notify-send" in script, "a menu launch has no terminal to show the error"
+    assert "LINUX_LAUNCHER" in body_of(cli, "function cmdDesktopUninstall(", "\n}\n")

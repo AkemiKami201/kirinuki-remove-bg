@@ -1440,3 +1440,28 @@ def test_remove_skips_inference_when_the_client_is_gone(client, monkeypatch):
     )
     assert r.status_code == server.CLIENT_CLOSED
     assert calls == [], "inference must be skipped"
+
+
+def test_parent_watch_is_off_without_a_parent(monkeypatch):
+    monkeypatch.delenv("RBL_PARENT_PID", raising=False)
+    assert server._parent_pid() is None
+    monkeypatch.setenv("RBL_PARENT_PID", "not-a-pid")
+    assert server._parent_pid() is None
+    monkeypatch.setenv("RBL_PARENT_PID", "1234")
+    assert server._parent_pid() == 1234
+
+
+def test_parent_watch_sees_live_and_dead_pids():
+    assert server._pid_exists(os.getpid()) is True
+    # Far above any pid_max in practice.
+    assert server._pid_exists(2 ** 30) is False
+
+
+def test_parent_watch_never_probes_with_os_kill_on_windows(monkeypatch):
+    """os.kill(pid, 0) on Windows terminates the process instead of probing."""
+    monkeypatch.setattr(server, "psutil", None)
+    monkeypatch.setattr(server.os, "name", "nt")
+    called = []
+    monkeypatch.setattr(server.os, "kill", lambda *a: called.append(a))
+    assert server._pid_exists(1234) is None
+    assert called == []

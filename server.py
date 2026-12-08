@@ -53,6 +53,7 @@ import glob
 import json
 import time
 import asyncio
+import signal
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -442,6 +443,47 @@ async def _evictor_loop() -> None:
             log.exception("Model evictor loop error (continuing)")
 
 
+# Set by the desktop app to its own pid. If the app dies without stopping us
+# (a crash, kill -9), the server would otherwise keep running and holding
+# its models in memory with nothing left to talk to.
+PARENT_WATCH_INTERVAL = 2.0
+
+
+def _parent_pid() -> int | None:
+    try:
+        pid = int(os.environ.get("RBL_PARENT_PID", ""))
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _pid_exists(pid: int) -> bool | None:
+    """None when it cannot be told safely."""
+    if psutil is not None:
+        return psutil.pid_exists(pid)
+    if os.name == "nt":
+        # os.kill(pid, 0) on Windows is TerminateProcess, not a probe.
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+async def _parent_watch_loop(pid: int) -> None:
+    while True:
+        await asyncio.sleep(PARENT_WATCH_INTERVAL)
+        if _pid_exists(pid) is False:
+            log.warning("Parent process %d is gone; shutting down.", pid)
+            if os.name == "nt":
+                os._exit(0)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
+
+
 def get_infer_lock() -> asyncio.Lock:
     global _INFER_LOCK
     if _INFER_LOCK is None:
@@ -585,7 +627,14 @@ async def lifespan(_app: FastAPI):
     """
     await _sweep_partial_downloads()
     await _start_evictor()
+    watcher = None
+    parent = _parent_pid()
+    if parent is not None and _pid_exists(parent) is not None:
+        log.info("Watching parent process %d; exits with it.", parent)
+        watcher = asyncio.create_task(_parent_watch_loop(parent))
     yield
+    if watcher is not None:
+        watcher.cancel()
     await _stop_evictor()
 
 

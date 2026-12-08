@@ -90,3 +90,33 @@ def test_electron_major_is_pinned():
     cli = CLI.read_text(encoding="utf-8")
     assert "electron@latest" not in cli
     assert "electron@${ELECTRON_VERSION}" in cli
+    assert "const ELECTRON_MAJOR = 45;" in cli
+
+
+def test_older_electron_installs_are_upgraded():
+    """npm only ran when the package was missing, so an existing install kept
+    its old Electron forever."""
+    cli = CLI.read_text(encoding="utf-8")
+    body = body_of(cli, "function ensureElectron(")
+    assert "installedElectronMajor(desktopDir)" in body
+    assert "have < ELECTRON_MAJOR" in body
+
+
+def test_window_size_and_position_are_remembered(main):
+    save = body_of(main, "function saveWindowState(")
+    assert "win.getNormalBounds()" in save, "the restore size, even when maximized"
+    assert "isMaximized()" in save
+    load = body_of(main, "function loadWindowState(")
+    assert "screen.getAllDisplays()" in load, (
+        "a position on a monitor that is gone would open the window off-screen"
+    )
+    create = body_of(main, "function createWindow(")
+    assert "loadWindowState()" in create
+    assert 'win.on("close", () => saveWindowState(win))' in create
+
+
+def test_the_server_exits_with_the_app(main):
+    """If Electron dies without stopping it, the server kept its models in
+    memory with nothing left to talk to."""
+    body = body_of(main, "function startServer(")
+    assert "RBL_PARENT_PID: String(process.pid)" in body

@@ -246,6 +246,9 @@ The first run downloads the Electron runtime once into `~/.kirinuki/`
 (it is not bundled, to keep the base install small). Everything else — models,
 sessions, privacy — works exactly like the web version.
 
+The desktop app uses Electron 45, which needs macOS 13 (Ventura) or later on a
+Mac and 64-bit Windows. On an older Mac, use the web interface (`kirinuki web`).
+
 **Install it as an app:**
 
 ```bash

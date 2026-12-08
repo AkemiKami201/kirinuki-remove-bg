@@ -3,7 +3,7 @@
 // web UI in a native window. Launched by bin/cli.js with RBL_PY / RBL_APP set.
 "use strict";
 
-const { app, BrowserWindow, dialog, nativeImage, session, shell } = require("electron");
+const { app, BrowserWindow, dialog, nativeImage, screen, session, shell } = require("electron");
 const { spawn } = require("child_process");
 const http = require("http");
 const net = require("net");
@@ -32,6 +32,8 @@ const LOG_TAIL_LINES = 15;
 // Importing onnxruntime and rembg on a slow disk takes a while, but nothing
 // close to this; past it something is wrong.
 const STARTUP_TIMEOUT_MS = 3 * 60 * 1000;
+const WINDOW_STATE = path.join(STATE_DIR, "window-state.json");
+const DEFAULT_BOUNDS = { width: 1200, height: 820 };
 
 app.setName(APP_NAME);
 
@@ -90,7 +92,8 @@ function startServer() {
   } catch (e) { rememberOutput("Could not open " + LOG_PATH + ": " + e.message); }
 
   const child = spawn(PY, [path.join(APP_DIR, "server.py")], {
-    env: Object.assign({}, process.env, { HOST, PORT }),
+    // The server exits on its own if this process dies without stopping it.
+    env: Object.assign({}, process.env, { HOST, PORT, RBL_PARENT_PID: String(process.pid) }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.expectedExit = false;
@@ -199,12 +202,43 @@ async function showServerError(win, message, detail) {
   if (!win.isDestroyed()) loadApp(win);
 }
 
+//  Window size and position, kept between launches
+
+function loadWindowState() {
+  let st;
+  try { st = JSON.parse(fs.readFileSync(WINDOW_STATE, "utf8")); } catch { return { ...DEFAULT_BOUNDS }; }
+  const ok = (n) => Number.isFinite(n);
+  if (!ok(st.width) || !ok(st.height)) return { ...DEFAULT_BOUNDS };
+  const out = { width: Math.max(720, st.width), height: Math.max(520, st.height), maximized: !!st.maximized };
+  // A monitor that was unplugged since would put the window off-screen;
+  // keep the position only if it still lands on a display.
+  if (ok(st.x) && ok(st.y)) {
+    const visible = screen.getAllDisplays().some(({ workArea: a }) =>
+      st.x < a.x + a.width - 100 && st.x + 100 > a.x && st.y >= a.y - 20 && st.y < a.y + a.height - 50);
+    if (visible) { out.x = st.x; out.y = st.y; }
+  }
+  return out;
+}
+
+function saveWindowState(win) {
+  try {
+    // getNormalBounds: the size to restore to, even when closed maximized.
+    const b = win.getNormalBounds();
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(WINDOW_STATE, JSON.stringify({ ...b, maximized: win.isMaximized() }));
+  } catch (e) { /* losing the size is not worth an error */ }
+}
+
 function createWindow() {
+  const st = loadWindowState();
   const win = new BrowserWindow({
-    width: 1200, height: 820, minWidth: 720, minHeight: 520,
+    width: st.width, height: st.height, x: st.x, y: st.y,
+    minWidth: 720, minHeight: 520,
     backgroundColor: "#0f0f12", title: APP_NAME, icon: ICON,
     webPreferences: { contextIsolation: true },
   });
+  if (st.maximized) win.maximize();
+  win.on("close", () => saveWindowState(win));
   win.on("page-title-updated", (e) => { e.preventDefault(); win.setTitle(APP_NAME); });
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url === URL || url.startsWith(URL + "/")) return { action: "allow" };
